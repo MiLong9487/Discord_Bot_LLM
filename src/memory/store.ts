@@ -1,0 +1,696 @@
+import crypto from 'node:crypto';
+import type { BotDatabase } from '../db/database.js';
+import type { Logger } from '../logger/index.js';
+import {
+  assertScopeReadable,
+  resolveReadableScopes,
+  type ConversationScope,
+} from '../security/scope.js';
+import type { ConversationArchive } from '../sessions/archive.js';
+import { computeSourceFingerprint, hashNormalized, MemoryGate, normalizeMemoryText } from './gate.js';
+import type { UserProfileStore } from './profiles.js';
+import type {
+  MemoryCandidate,
+  MemoryEventRecord,
+  MemoryRecord,
+  MemoryTier,
+} from './types.js';
+
+export interface IngestResult {
+  action: 'inserted' | 'deduped' | 'superseded' | 'rejected';
+  reason?: string;
+  memory?: MemoryRecord;
+  supersededIds?: string[];
+}
+
+export interface ForgetResult {
+  forgottenMemoryIds: string[];
+  forgottenSummaryIds: string[];
+  forgottenEventIds: string[];
+  rebuiltProfileIds: string[];
+  redactedMessageCount: number;
+}
+
+export class MemoryStore {
+  public readonly gate: MemoryGate;
+
+  constructor(
+    private readonly db: BotDatabase,
+    private readonly profiles: UserProfileStore,
+    private readonly archive: ConversationArchive,
+    private readonly logger: Logger,
+  ) {
+    this.gate = new MemoryGate(profiles);
+  }
+
+  public ingestCandidate(
+    originScope: ConversationScope,
+    candidate: MemoryCandidate,
+  ): IngestResult {
+    const decision = this.gate.evaluate(originScope, candidate);
+    if (!decision.accepted || !decision.normalizedContent || !decision.normalizedHash) {
+      if (decision.reason?.startsWith('sensitive_content:')) {
+        this.db.recordAudit({
+          actorUserId: candidate.ownerUserId ?? 'system',
+          action: 'memory_secret_blocked',
+          scopeKey: candidate.targetScopeKey,
+          details: { reason: decision.reason },
+        });
+      }
+      return { action: 'rejected', reason: decision.reason };
+    }
+
+    const content = decision.normalizedContent;
+    const normalizedHash = decision.normalizedHash;
+    const sourceFingerprint = decision.sourceFingerprint ?? computeSourceFingerprint(
+      candidate.targetScopeKey,
+      candidate.sourceMessageIds,
+      content,
+    );
+
+    return this.db.transaction(() => {
+      // 1. Check if this exact source_fingerprint was explicitly forgotten before (prevent resurrection!)
+      const tombstoned = this.db.sqlite
+        .prepare(
+          `SELECT id FROM memories
+           WHERE scope_key = ? AND source_fingerprint = ? AND status = 'forgotten'
+           LIMIT 1`,
+        )
+        .get(candidate.targetScopeKey, sourceFingerprint) as { id?: string } | undefined;
+      if (tombstoned?.id) {
+        return { action: 'rejected', reason: 'previously_forgotten_fingerprint' } as IngestResult;
+      }
+
+      // 2. Exact normalized hash deduplication within scope
+      const duplicate = this.db.sqlite
+        .prepare(
+          `SELECT * FROM memories
+           WHERE scope_key = ? AND normalized_hash = ? AND status = 'active'
+           LIMIT 1`,
+        )
+        .get(candidate.targetScopeKey, normalizedHash) as Record<string, unknown> | undefined;
+
+      if (duplicate) {
+        const existing = mapMemoryRow(duplicate);
+        const mergedSources = Array.from(new Set([...existing.sourceMessageIds, ...candidate.sourceMessageIds]));
+        const mergedTopics = Array.from(new Set([...existing.topics, ...candidate.topics]));
+        const mergedUsers = Array.from(new Set([...existing.relatedUserIds, ...candidate.relatedUserIds]));
+        const now = new Date().toISOString();
+        const boostedConfidence = Math.min(1, Math.max(existing.confidence, candidate.confidence) + 0.03);
+        const boostedImportance = Math.min(1, Math.max(existing.importance, candidate.importance));
+
+        this.db.sqlite
+          .prepare(
+            `UPDATE memories
+             SET source_message_ids = ?, topics = ?, related_user_ids = ?,
+                 confidence = ?, importance = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            JSON.stringify(mergedSources),
+            JSON.stringify(mergedTopics),
+            JSON.stringify(mergedUsers),
+            boostedConfidence,
+            boostedImportance,
+            now,
+            existing.id,
+          );
+        this.linkSources(existing.id, candidate.sourceMessageIds);
+        this.upsertFts(existing.id, existing.scopeKey, existing.content, mergedTopics);
+        return { action: 'deduped', memory: this.getById(existing.id)! };
+      }
+
+      // 3. Contradiction / slot-update resolution via factKey
+      const supersededIds: string[] = [];
+      const newId = crypto.randomUUID();
+      const now = new Date().toISOString();
+
+      if (candidate.factKey) {
+        const conflicting = this.db.sqlite
+          .prepare(
+            `SELECT id FROM memories
+             WHERE scope_key = ? AND fact_key = ? AND status = 'active'`,
+          )
+          .all(candidate.targetScopeKey, candidate.factKey) as Array<{ id: string }>;
+        for (const row of conflicting) {
+          supersededIds.push(row.id);
+        }
+      }
+
+      // 4. Insert new memory record
+      this.db.sqlite
+        .prepare(
+          `INSERT INTO memories
+           (id, tier, category, content, normalized_hash, scope_key, scope_type, guild_id, channel_id, owner_user_id,
+            related_user_ids, topics, source_message_ids, source_fingerprint, epistemic_status, status, superseded_by,
+            fact_key, importance, confidence, recall_count, last_recalled_at, expires_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+        )
+        .run(
+          newId,
+          candidate.tier,
+          candidate.category,
+          content,
+          normalizedHash,
+          candidate.targetScopeKey,
+          candidate.targetScopeType,
+          candidate.guildId ?? null,
+          candidate.channelId ?? null,
+          candidate.ownerUserId ?? null,
+          JSON.stringify(candidate.relatedUserIds),
+          JSON.stringify(candidate.topics),
+          JSON.stringify(candidate.sourceMessageIds),
+          sourceFingerprint,
+          candidate.epistemicStatus,
+          candidate.factKey ?? null,
+          candidate.importance,
+          candidate.confidence,
+          candidate.expiresAt ?? null,
+          now,
+          now,
+        );
+
+      // 5. Mark superseded memories & purge them from FTS5 so stale preferences never return
+      for (const oldId of supersededIds) {
+        this.db.sqlite
+          .prepare(
+            `UPDATE memories
+             SET status = 'superseded', superseded_by = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(newId, now, oldId);
+        this.deleteFts(oldId);
+      }
+
+      this.linkSources(newId, candidate.sourceMessageIds);
+      this.upsertFts(newId, candidate.targetScopeKey, content, candidate.topics);
+
+      // 6. Sync structured User Profile slot if applicable
+      if (candidate.profileSlot) {
+        this.profiles.upsertFact({
+          scope: originScope,
+          userId: candidate.profileSlot.userId,
+          displayName: candidate.profileSlot.displayName,
+          slotKey: candidate.profileSlot.slotKey,
+          value: candidate.profileSlot.value,
+          sourceMemoryId: newId,
+          confidence: candidate.confidence,
+        });
+      }
+
+      return {
+        action: supersededIds.length > 0 ? 'superseded' : 'inserted',
+        memory: this.getById(newId)!,
+        supersededIds,
+      };
+    });
+  }
+
+  public addExplicitMemory(input: {
+    scope: ConversationScope;
+    actorUserId: string;
+    actorName: string;
+    content: string;
+    tier?: MemoryTier;
+    topics?: string[];
+    factKey?: string;
+    profileSlotKey?: string;
+  }): IngestResult {
+    const targetScopeKey =
+      input.scope.scopeType === 'dm'
+        ? input.scope.scopeKey
+        : input.scope.guildId
+          ? `guild:${input.scope.guildId}`
+          : input.scope.scopeKey;
+    const targetScopeType =
+      input.scope.scopeType === 'dm'
+        ? 'dm'
+        : input.scope.guildId
+          ? 'guild'
+          : input.scope.scopeType;
+
+    const result = this.ingestCandidate(input.scope, {
+      tier: input.tier ?? 'semantic',
+      category: 'explicit',
+      content: input.content,
+      targetScopeKey,
+      targetScopeType,
+      guildId: input.scope.guildId,
+      channelId: input.scope.channelId,
+      ownerUserId: input.actorUserId,
+      relatedUserIds: [input.actorUserId],
+      topics: input.topics ?? ['手動記憶'],
+      sourceMessageIds: [],
+      epistemicStatus: 'explicit',
+      factKey: input.factKey,
+      profileSlot: input.profileSlotKey
+        ? {
+            userId: input.actorUserId,
+            displayName: input.actorName,
+            slotKey: input.profileSlotKey,
+            value: input.content,
+          }
+        : undefined,
+      importance: 0.95,
+      confidence: 1.0,
+    });
+
+    if (result.memory) {
+      this.db.recordAudit({
+        actorUserId: input.actorUserId,
+        action: 'memory_add_explicit',
+        scopeKey: targetScopeKey,
+        targetId: result.memory.id,
+      });
+    }
+    return result;
+  }
+
+  public getById(id: string): MemoryRecord | null {
+    const row = this.db.sqlite
+      .prepare('SELECT * FROM memories WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? mapMemoryRow(row) : null;
+  }
+
+  public listVisible(
+    viewerScope: ConversationScope,
+    options: { limit?: number; tier?: MemoryTier; ownerUserId?: string } = {},
+  ): MemoryRecord[] {
+    const allowedScopes = resolveReadableScopes(viewerScope);
+    const placeholders = allowedScopes.map(() => '?').join(',');
+    const params: Array<string | number> = [...allowedScopes];
+    let sql = `
+      SELECT m.* FROM memories m
+      WHERE m.scope_key IN (${placeholders})
+        AND m.status = 'active'
+    `;
+    if (options.tier) {
+      sql += ' AND m.tier = ?';
+      params.push(options.tier);
+    }
+    if (options.ownerUserId) {
+      sql += ' AND m.owner_user_id = ?';
+      params.push(options.ownerUserId);
+    }
+    sql += ' ORDER BY m.importance DESC, m.updated_at DESC LIMIT ?';
+    params.push(options.limit ?? 30);
+
+    const rows = this.db.sqlite.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    return rows.map(mapMemoryRow).filter((m) => {
+      if (m.ownerUserId && this.profiles.isMemoryDisabled(viewerScope, m.ownerUserId)) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  public markRecalled(memoryIds: string[]): void {
+    if (memoryIds.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.sqlite.prepare(
+      `UPDATE memories
+       SET recall_count = recall_count + 1, last_recalled_at = ?
+       WHERE id = ?`,
+    );
+    for (const id of memoryIds) {
+      stmt.run(now, id);
+    }
+  }
+
+  public createEvent(input: {
+    scope: ConversationScope;
+    eventType: MemoryEventRecord['eventType'];
+    title: string;
+    summary: string;
+    participants: string[];
+    sourceMemoryIds?: string[];
+    sourceMessageIds?: string[];
+    occurredAt?: string;
+  }): MemoryEventRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.sqlite
+      .prepare(
+        `INSERT INTO memory_events
+         (id, scope_key, guild_id, event_type, title, summary, participants, source_memory_ids, source_message_ids, status, occurred_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+      )
+      .run(
+        id,
+        input.scope.scopeKey,
+        input.scope.guildId ?? null,
+        input.eventType,
+        input.title.slice(0, 120),
+        input.summary.slice(0, 500),
+        JSON.stringify(input.participants),
+        JSON.stringify(input.sourceMemoryIds ?? []),
+        JSON.stringify(input.sourceMessageIds ?? []),
+        input.occurredAt ?? now,
+        now,
+      );
+    return this.getEventById(id)!;
+  }
+
+  public listActiveEvents(viewerScope: ConversationScope, limit = 10): MemoryEventRecord[] {
+    const allowedScopes = resolveReadableScopes(viewerScope);
+    const placeholders = allowedScopes.map(() => '?').join(',');
+    const rows = this.db.sqlite
+      .prepare(
+        `SELECT * FROM memory_events
+         WHERE scope_key IN (${placeholders}) AND status = 'active'
+         ORDER BY occurred_at DESC
+         LIMIT ?`,
+      )
+      .all(...allowedScopes, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapEventRow);
+  }
+
+  /**
+   * Cascading Forget:
+   * Deletes/tombstones matching memories, purges FTS5 indexes, removes/recomputes derived
+   * user profile facts & summaries, invalidates derived episodic summaries & events referencing
+   * the same source messages or content, and redacts source archive rows.
+   */
+  public forget(input: {
+    viewerScope: ConversationScope;
+    actorUserId: string;
+    isAdmin: boolean;
+    memoryId?: string;
+    keyword?: string;
+    redactArchive?: boolean;
+  }): ForgetResult {
+    const allowedScopes = resolveReadableScopes(input.viewerScope);
+    const targets: MemoryRecord[] = [];
+
+    if (input.memoryId) {
+      const mem = this.getById(input.memoryId);
+      if (mem && mem.status !== 'forgotten') {
+        assertScopeReadable(input.viewerScope, mem.scopeKey);
+        if (!input.isAdmin && mem.ownerUserId && mem.ownerUserId !== input.actorUserId) {
+          throw new Error('Permission denied: cannot forget another user memory.');
+        }
+        targets.push(mem);
+      }
+    } else if (input.keyword && input.keyword.trim().length >= 2) {
+      const kw = input.keyword.trim().toLowerCase();
+      const visible = this.listVisible(input.viewerScope, { limit: 200 });
+      for (const m of visible) {
+        const canDelete = input.isAdmin || !m.ownerUserId || m.ownerUserId === input.actorUserId;
+        if (canDelete && m.content.toLowerCase().includes(kw)) {
+          targets.push(m);
+        }
+      }
+    }
+
+    const forgottenMemoryIds: string[] = [];
+    const forgottenSummaryIds: string[] = [];
+    const forgottenEventIds: string[] = [];
+    const rebuiltProfiles = new Set<string>();
+    const linkedMessageIds = new Set<string>();
+    const sensitiveTerms = new Set<string>();
+
+    if (input.keyword && input.keyword.trim().length >= 2) {
+      sensitiveTerms.add(input.keyword.trim().toLowerCase());
+    }
+
+    this.db.transaction(() => {
+      const now = new Date().toISOString();
+
+      for (const m of targets) {
+        forgottenMemoryIds.push(m.id);
+        for (const msgId of m.sourceMessageIds) linkedMessageIds.add(msgId);
+        // Extract meaningful phrase tokens from forgotten memory for summary cascade check
+        const cleaned = normalizeMemoryText(m.content).toLowerCase();
+        if (cleaned.length >= 4) sensitiveTerms.add(cleaned);
+
+        // Tombstone memory content so source_fingerprint blocks resurrection while removing raw data
+        this.db.sqlite
+          .prepare(
+            `UPDATE memories
+             SET status = 'forgotten', content = '[forgotten]', normalized_hash = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(hashNormalized(`forgotten:${m.id}`), now, m.id);
+        this.deleteFts(m.id);
+
+        // Cascade to user_profile_facts linked to this memory
+        const affectedFacts = this.db.sqlite
+          .prepare(
+            `SELECT id, profile_id FROM user_profile_facts
+             WHERE source_memory_id = ? AND status != 'forgotten'`,
+          )
+          .all(m.id) as Array<{ id: string; profile_id: string }>;
+        for (const af of affectedFacts) {
+          this.db.sqlite
+            .prepare(
+              `UPDATE user_profile_facts
+               SET status = 'forgotten', value = '[forgotten]', updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(now, af.id);
+          rebuiltProfiles.add(af.profile_id);
+        }
+      }
+
+      // Also check any active user_profile_facts matching the explicit forgotten keyword in allowed scopes
+      if (input.keyword && input.keyword.trim().length >= 2) {
+        const kwLower = input.keyword.trim().toLowerCase();
+        const profileScopePrefix =
+          input.viewerScope.scopeType === 'dm'
+            ? input.viewerScope.scopeKey
+            : `guild:${input.viewerScope.guildId}`;
+        const factRows = this.db.sqlite
+          .prepare(
+            `SELECT f.id, f.profile_id, f.value, p.user_id
+             FROM user_profile_facts f
+             JOIN user_profiles p ON p.id = f.profile_id
+             WHERE p.profile_scope = ? AND f.status = 'active'`,
+          )
+          .all(profileScopePrefix) as Array<{
+          id: string;
+          profile_id: string;
+          value: string;
+          user_id: string;
+        }>;
+        for (const fr of factRows) {
+          const canDelete = input.isAdmin || fr.user_id === input.actorUserId;
+          if (canDelete && fr.value.toLowerCase().includes(kwLower)) {
+            this.db.sqlite
+              .prepare(
+                `UPDATE user_profile_facts
+                 SET status = 'forgotten', value = '[forgotten]', updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(now, fr.id);
+            rebuiltProfiles.add(fr.profile_id);
+          }
+        }
+      }
+
+      // Cascade to derived episodic summaries & other memories referencing the same source messages or terms
+      const placeholders = allowedScopes.map(() => '?').join(',');
+      const remainingActive = this.db.sqlite
+        .prepare(
+          `SELECT * FROM memories
+           WHERE scope_key IN (${placeholders}) AND status = 'active'`,
+        )
+        .all(...allowedScopes) as Array<Record<string, unknown>>;
+
+      for (const row of remainingActive) {
+        const mem = mapMemoryRow(row);
+        const sharesSource = mem.sourceMessageIds.some((id) => linkedMessageIds.has(id));
+        const contentLower = mem.content.toLowerCase();
+        const matchesTerm =
+          mem.category === 'summary' &&
+          [...sensitiveTerms].some((t) => t.length >= 2 && contentLower.includes(t));
+
+        if ((mem.category === 'summary' && sharesSource) || matchesTerm) {
+          forgottenSummaryIds.push(mem.id);
+          this.db.sqlite
+            .prepare(
+              `UPDATE memories
+               SET status = 'forgotten', content = '[forgotten]', normalized_hash = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(hashNormalized(`forgotten:${mem.id}`), now, mem.id);
+          this.deleteFts(mem.id);
+        }
+      }
+
+      // Cascade to memory_events
+      const activeEvents = this.db.sqlite
+        .prepare(
+          `SELECT * FROM memory_events
+           WHERE scope_key IN (${placeholders}) AND status = 'active'`,
+        )
+        .all(...allowedScopes) as Array<Record<string, unknown>>;
+      const forgottenMemSet = new Set([...forgottenMemoryIds, ...forgottenSummaryIds]);
+      for (const row of activeEvents) {
+        const ev = mapEventRow(row);
+        const touchesMem = ev.sourceMemoryIds.some((id) => forgottenMemSet.has(id));
+        const touchesMsg = ev.sourceMessageIds.some((id) => linkedMessageIds.has(id));
+        const evText = `${ev.title} ${ev.summary}`.toLowerCase();
+        const touchesTerm = [...sensitiveTerms].some((t) => t.length >= 2 && evText.includes(t));
+        if (touchesMem || touchesMsg || touchesTerm) {
+          forgottenEventIds.push(ev.id);
+          this.db.sqlite
+            .prepare(
+              `UPDATE memory_events
+               SET status = 'forgotten', title = '[forgotten]', summary = '[forgotten]', updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(now, ev.id);
+        }
+      }
+
+      // Rebuild affected user profile summaries cleanly from remaining active facts
+      for (const pid of rebuiltProfiles) {
+        this.profiles.rebuildProfileSummary(pid);
+      }
+
+      this.db.recordAudit({
+        actorUserId: input.actorUserId,
+        action: 'memory_forget',
+        scopeKey: input.viewerScope.scopeKey,
+        details: {
+          forgottenMemoryCount: forgottenMemoryIds.length,
+          forgottenSummaryCount: forgottenSummaryIds.length,
+          forgottenEventCount: forgottenEventIds.length,
+          rebuiltProfileCount: rebuiltProfiles.size,
+        },
+      });
+    });
+
+    const redactedMessageCount =
+      input.redactArchive !== false && linkedMessageIds.size > 0
+        ? this.archive.redactByDiscordMessageIds([...linkedMessageIds])
+        : 0;
+
+    this.logger.info('Memory forget cascade completed', {
+      scopeKey: input.viewerScope.scopeKey,
+      forgottenMemoryIds: forgottenMemoryIds.length,
+      forgottenSummaryIds: forgottenSummaryIds.length,
+      forgottenEventIds: forgottenEventIds.length,
+      rebuiltProfiles: rebuiltProfiles.size,
+      redactedMessageCount,
+    });
+
+    return {
+      forgottenMemoryIds,
+      forgottenSummaryIds,
+      forgottenEventIds,
+      rebuiltProfileIds: [...rebuiltProfiles],
+      redactedMessageCount,
+    };
+  }
+
+  public pruneExpiredMemories(nowIso = new Date().toISOString()): number {
+    const expired = this.db.sqlite
+      .prepare(
+        `SELECT id FROM memories
+         WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < ?`,
+      )
+      .all(nowIso) as Array<{ id: string }>;
+    if (expired.length === 0) return 0;
+
+    this.db.transaction(() => {
+      for (const row of expired) {
+        this.db.sqlite
+          .prepare(`UPDATE memories SET status = 'expired', updated_at = ? WHERE id = ?`)
+          .run(nowIso, row.id);
+        this.deleteFts(row.id);
+      }
+    });
+    return expired.length;
+  }
+
+  private linkSources(memoryId: string, sourceMessageIds: string[]): void {
+    const stmt = this.db.sqlite.prepare(
+      'INSERT OR IGNORE INTO memory_sources (memory_id, discord_message_id) VALUES (?, ?)',
+    );
+    for (const msgId of sourceMessageIds) {
+      if (msgId) stmt.run(memoryId, msgId);
+    }
+  }
+
+  private upsertFts(memoryId: string, scopeKey: string, content: string, topics: string[]): void {
+    this.deleteFts(memoryId);
+    const topicsStr = topics.join(' ');
+    this.db.sqlite
+      .prepare('INSERT INTO memories_fts_trigram (memory_id, scope_key, content, topics) VALUES (?, ?, ?, ?)')
+      .run(memoryId, scopeKey, content, topicsStr);
+    this.db.sqlite
+      .prepare('INSERT INTO memories_fts_unicode (memory_id, scope_key, content, topics) VALUES (?, ?, ?, ?)')
+      .run(memoryId, scopeKey, content, topicsStr);
+  }
+
+  private deleteFts(memoryId: string): void {
+    this.db.sqlite.prepare('DELETE FROM memories_fts_trigram WHERE memory_id = ?').run(memoryId);
+    this.db.sqlite.prepare('DELETE FROM memories_fts_unicode WHERE memory_id = ?').run(memoryId);
+  }
+
+  private getEventById(id: string): MemoryEventRecord | null {
+    const row = this.db.sqlite
+      .prepare('SELECT * FROM memory_events WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? mapEventRow(row) : null;
+  }
+}
+
+export function mapMemoryRow(row: Record<string, unknown>): MemoryRecord {
+  return {
+    id: String(row.id),
+    tier: String(row.tier) as MemoryRecord['tier'],
+    category: String(row.category) as MemoryRecord['category'],
+    content: String(row.content),
+    normalizedHash: String(row.normalized_hash),
+    scopeKey: String(row.scope_key),
+    scopeType: String(row.scope_type) as MemoryRecord['scopeType'],
+    guildId: row.guild_id ? String(row.guild_id) : null,
+    channelId: row.channel_id ? String(row.channel_id) : null,
+    ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
+    relatedUserIds: parseJsonStrArray(row.related_user_ids),
+    topics: parseJsonStrArray(row.topics),
+    sourceMessageIds: parseJsonStrArray(row.source_message_ids),
+    sourceFingerprint: row.source_fingerprint ? String(row.source_fingerprint) : null,
+    epistemicStatus: String(row.epistemic_status) as MemoryRecord['epistemicStatus'],
+    status: String(row.status) as MemoryRecord['status'],
+    supersededBy: row.superseded_by ? String(row.superseded_by) : null,
+    factKey: row.fact_key ? String(row.fact_key) : null,
+    importance: Number(row.importance),
+    confidence: Number(row.confidence),
+    recallCount: Number(row.recall_count ?? 0),
+    lastRecalledAt: row.last_recalled_at ? String(row.last_recalled_at) : null,
+    expiresAt: row.expires_at ? String(row.expires_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapEventRow(row: Record<string, unknown>): MemoryEventRecord {
+  return {
+    id: String(row.id),
+    scopeKey: String(row.scope_key),
+    guildId: row.guild_id ? String(row.guild_id) : null,
+    eventType: String(row.event_type) as MemoryEventRecord['eventType'],
+    title: String(row.title),
+    summary: String(row.summary),
+    participants: parseJsonStrArray(row.participants),
+    sourceMemoryIds: parseJsonStrArray(row.source_memory_ids),
+    sourceMessageIds: parseJsonStrArray(row.source_message_ids),
+    status: String(row.status) as MemoryEventRecord['status'],
+    occurredAt: String(row.occurred_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function parseJsonStrArray(raw: unknown): string[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}

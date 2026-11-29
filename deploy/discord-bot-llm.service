@@ -1,0 +1,31 @@
+[Unit]
+Description=Discord Multi-Agent Long-Term Memory Chat Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=discordbot
+Group=discordbot
+WorkingDirectory=/opt/discord-bot-llm
+EnvironmentFile=/opt/discord-bot-llm/.env
+ExecStart=/usr/local/bin/node /opt/discord-bot-llm/dist/index.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/discord-bot-llm/data /opt/discord-bot-llm/runtime /home/discordbot/.gemini /home/discordbot/.codex /home/discordbot/.claude
+RestrictSUIDSGID=true
+LockPersonality=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=discord-bot-llm
+
+[Install]
+WantedBy=multi-user.target

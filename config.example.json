@@ -1,0 +1,91 @@
+{
+  "bot": {
+    "name": "小光",
+    "aliases": ["小光", "Hikari", "阿光"],
+    "timezone": "Asia/Taipei"
+  },
+  "providers": {
+    "primary": "antigravity",
+    "fallbackOrder": ["antigravity", "claude", "codex"],
+    "timeoutMs": 90000,
+    "quotaCooldownMs": 900000,
+    "errorCooldownMs": 120000,
+    "antigravity": {
+      "enabled": true,
+      "binary": "agy",
+      "mode": "headless",
+      "defaultModel": "gemini-3.8-flash-medium",
+      "defaultEffort": "medium",
+      "stripApiKeys": true
+    },
+    "codex": {
+      "enabled": true,
+      "binary": "codex",
+      "mode": "app-server",
+      "defaultModel": "",
+      "defaultEffort": "medium"
+    },
+    "claude": {
+      "enabled": true,
+      "binary": "claude",
+      "defaultModel": "sonnet",
+      "defaultEffort": "medium"
+    }
+  },
+  "memory": {
+    "workingWindowSize": 16,
+    "recallTopK": 10,
+    "contextBudgetChars": 3200,
+    "minRelevanceScore": 0.22,
+    "archiveRetentionDays": 90,
+    "enableDeltaLedger": true
+  },
+  "dreaming": {
+    "enabled": true,
+    "provider": "",
+    "model": "gemini-3.8-flash-low",
+    "effort": "low",
+    "messageThreshold": 15,
+    "idleMinutes": 20,
+    "intervalMinutes": 60,
+    "maxMessagesPerRun": 40
+  },
+  "groupChat": {
+    "coalesceWindowMs": 1800,
+    "coalesceMaxWaitMs": 5000,
+    "hotChatBatchScale": 2.0,
+    "bareMentionDebounceMs": 2200,
+    "followUpWindowMs": 180000,
+    "followUpMaxTurns": 8,
+    "hotChatWindowMs": 60000,
+    "hotChatMinMessages": 6,
+    "hotChatMinSpeakers": 2,
+    "interjectBaseChance": 0.05,
+    "interjectStepChance": 0.08,
+    "interjectMaxChance": 0.45,
+    "perUserCooldownMs": 4000,
+    "perChannelRateLimitPerMin": 12,
+    "enableModelDecisionGate": false,
+    "decisionGateProvider": "",
+    "decisionGateModel": "gemini-3.8-flash-low",
+    "maxBubblesPerReply": 3,
+    "bubbleDelayMs": 450
+  },
+  "proactive": {
+    "defaultEnabled": false,
+    "checkIntervalMs": 600000,
+    "idleMinutes": 45,
+    "maxFreshHours": 24,
+    "cooldownMinutes": 120,
+    "dailyMaxPerChannel": 3,
+    "activeStartHour": 9,
+    "activeEndHour": 23,
+    "triggerChance": 0.35
+  },
+  "security": {
+    "adminUserIds": [],
+    "maxMessageChars": 4000,
+    "maxConcurrentTurns": 4,
+    "allowDm": true
+  }
+}
