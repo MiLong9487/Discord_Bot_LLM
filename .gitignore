@@ -2,6 +2,7 @@ node_modules/
 dist/
 data/
 runtime/
+logs/
 config.json
 .env
 .env.*

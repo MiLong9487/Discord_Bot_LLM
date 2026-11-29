@@ -1,0 +1,47 @@
+export { GroupChatterState, type ChannelLedger, type GroupChatterConfig } from './chatterState.js';
+export {
+    ResponseDecisionEngine,
+    type DecisionAction,
+    type FastModelGateFn,
+    type IncomingChatEvent,
+    type ReplyIntent,
+    type ResponseDecision,
+} from './decisionEngine.js';
+export {
+    formatRelativeTime,
+    MessageCoalescer,
+    partitionBacklog,
+    type CoalescedBatch,
+    type CoalescerConfig,
+    type QueuedMessage,
+} from './coalescer.js';
+export {
+    formatDiscordReply,
+    hasRunawayRepetition,
+    splitByCharLimit,
+    type FormattedReply,
+} from './replyFormatter.js';
+export {
+    evaluateProactiveEligibility,
+    getLocalHour,
+    isWithinActiveHours,
+    ProactiveScheduler,
+    type ProactiveChannelPolicy,
+    type ProactiveEligibilityInput,
+} from './proactive.js';
+export {
+    analyzeIncomingTriggers,
+    compileMessageIgnoreRules,
+    evaluateScopePolicy,
+    shouldIgnoreNonChatMessage,
+    type CompiledMessageIgnoreRules,
+    type ScopePolicyResult,
+    type TriggerAnalysisInput,
+    type TriggerAnalysisResult,
+} from './messageFilter.js';
+export {
+    ConversationService,
+    type ConversationServiceDependencies,
+    type IncomingMessageContext,
+    type OutboundReplyAdapter,
+} from './conversationService.js';

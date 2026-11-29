@@ -19,7 +19,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/opt/discord-bot-llm/data /opt/discord-bot-llm/runtime /home/discordbot/.gemini /home/discordbot/.codex /home/discordbot/.claude
+ReadWritePaths=/opt/discord-bot-llm/data /opt/discord-bot-llm/runtime /opt/discord-bot-llm/logs /home/discordbot/.gemini /home/discordbot/.codex /home/discordbot/.claude
 RestrictSUIDSGID=true
 LockPersonality=true
 

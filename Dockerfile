@@ -24,8 +24,8 @@ COPY --from=builder /app/dist ./dist
 COPY config ./config
 COPY config.example.json ./.env.example ./
 
-RUN mkdir -p /app/data /app/runtime/sandbox-cwd && \
-    chown -R botuser:botuser /app/data /app/runtime && \
+RUN mkdir -p /app/data /app/runtime/sandbox-cwd /app/logs && \
+    chown -R botuser:botuser /app/data /app/runtime /app/logs && \
     chmod 700 /app/runtime/sandbox-cwd
 
 USER botuser

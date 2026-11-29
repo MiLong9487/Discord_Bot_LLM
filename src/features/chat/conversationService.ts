@@ -1,0 +1,621 @@
+import type { AppConfig, ProviderId } from '../../shared/config/schema.js';
+import type { AppLogger } from '../../shared/logging/index.js';
+import type { ConversationScope } from '../../shared/security/scope.js';
+import type { DreamingWorker } from '../dreaming/api.js';
+import {
+    extractMemoryCandidates,
+    type MemoryRetriever,
+    type MemoryStore,
+    type UserProfileStore,
+} from '../memory/api.js';
+import type { OutboundMessageStore } from '../multiBackend/api.js';
+import type { PersonaManager } from '../persona/api.js';
+import { ProviderError, type ProviderManager } from '../providers/api.js';
+import type { ConversationArchive, SessionCoordinator, SessionStore } from '../sessions/api.js';
+import type { GroupChatterState } from './chatterState.js';
+import {
+    formatRelativeTime,
+    MessageCoalescer,
+    type CoalescedBatch,
+} from './coalescer.js';
+import { ResponseDecisionEngine, type IncomingChatEvent } from './decisionEngine.js';
+import {
+    compileMessageIgnoreRules,
+    evaluateScopePolicy,
+    shouldIgnoreNonChatMessage,
+    type CompiledMessageIgnoreRules,
+} from './messageFilter.js';
+import { ProactiveScheduler } from './proactive.js';
+import { formatDiscordReply } from './replyFormatter.js';
+
+export interface OutboundReplyAdapter {
+    startTyping?: () => () => void;
+    sendBubble: (text: string, options: { replyToMessageId?: string }) => Promise<string | void>;
+}
+
+export interface IncomingMessageContext extends IncomingChatEvent {
+    guildName?: string;
+    channelName?: string;
+    replyToMessageId?: string;
+    replyToSummary?: string;
+    adapter: OutboundReplyAdapter;
+}
+
+export interface ConversationServiceDependencies {
+    config: AppConfig;
+    logger: AppLogger;
+    persona: PersonaManager;
+    providerManager: ProviderManager;
+    archive: ConversationArchive;
+    sessions: SessionStore;
+    coordinator: SessionCoordinator;
+    profiles: UserProfileStore;
+    memoryStore: MemoryStore;
+    retriever: MemoryRetriever;
+    dreaming: DreamingWorker;
+    outboundMessages: OutboundMessageStore;
+    chatter: GroupChatterState;
+    db: import('../../shared/db/database.js').BotDatabase;
+    now?: () => number;
+    rng?: () => number;
+    onProactiveAdapter?: (scope: ConversationScope) => OutboundReplyAdapter | null;
+}
+
+/**
+ * Focused orchestration service solely responsible for chat turns, coalescing,
+ * proactive speaking, handoff summaries, and outbound message ownership persistence.
+ * Command handlers live separately under `src/commands/<name>/index.ts`.
+ */
+export class ConversationService {
+    public readonly decisionEngine: ResponseDecisionEngine;
+    public readonly coalescer: MessageCoalescer;
+    public readonly proactive: ProactiveScheduler;
+
+    private readonly now: () => number;
+    private readonly ignoreRules: CompiledMessageIgnoreRules;
+    private readonly scopeAdapters = new Map<string, OutboundReplyAdapter>();
+    private readonly scopeMeta = new Map<string, { guildName?: string; channelName?: string }>();
+    private stopped = false;
+
+    constructor(private readonly deps: ConversationServiceDependencies) {
+        this.now = deps.now ?? (() => Date.now());
+        this.ignoreRules = compileMessageIgnoreRules(
+            deps.config.discord.ignoreMessagePrefixes,
+            deps.config.discord.ignoreMessagePatterns,
+        );
+
+        const fastModelGate = deps.config.groupChat.enableModelDecisionGate
+            ? async (input: {
+                scope: ConversationScope;
+                authorName: string;
+                content: string;
+                activeTopic?: string;
+            }): Promise<boolean> => {
+                const gateProvider = (deps.config.groupChat.decisionGateProvider ||
+                    deps.providerManager.getPrimaryProviderId()) as ProviderId;
+                try {
+                    const res = await deps.providerManager.sendWithFallback({
+                        preferredProvider: gateProvider,
+                        request: {
+                            scopeKey: `gate:${input.scope.scopeKey}`,
+                            systemPrompt:
+                                '你是群聊插話判斷器。只需回答 YES 或 NO：若群友的這句話適合 AI 群友自然簡短接一句，回答 YES；否則回答 NO。',
+                            userPrompt: `話題：${input.activeTopic ?? '無'}\n${input.authorName}: ${input.content}`,
+                            model: deps.config.groupChat.decisionGateModel || undefined,
+                            effort: 'low',
+                            timeoutMs: 12_000,
+                            purpose: 'decision_gate',
+                        },
+                    });
+                    return /^\s*YES\b/i.test(res.text);
+                } catch {
+                    return false;
+                }
+            }
+            : undefined;
+
+        this.decisionEngine = new ResponseDecisionEngine(
+            deps.config,
+            deps.chatter,
+            deps.rng ?? (() => Math.random()),
+            fastModelGate,
+        );
+
+        this.coalescer = new MessageCoalescer(
+            {
+                coalesceWindowMs: deps.config.groupChat.coalesceWindowMs,
+                coalesceMaxWaitMs: deps.config.groupChat.coalesceMaxWaitMs,
+                hotChatBatchScale: deps.config.groupChat.hotChatBatchScale,
+            },
+            scopeKey => deps.coordinator.isBusy(scopeKey),
+            (scopeKey, nowMs) => deps.chatter.isHot(scopeKey, nowMs),
+            async batch => {
+                if (this.stopped) return;
+                const adapter = this.scopeAdapters.get(batch.scope.scopeKey);
+                if (!adapter) return;
+                await this.executeBatchTurn(batch, adapter);
+            },
+        );
+
+        this.proactive = new ProactiveScheduler(
+            deps.config,
+            deps.db,
+            deps.chatter,
+            scopeKey => deps.coordinator.isBusy(scopeKey),
+            async scope => {
+                if (this.stopped) return;
+                const adapter =
+                    deps.onProactiveAdapter?.(scope) ?? this.scopeAdapters.get(scope.scopeKey) ?? null;
+                if (!adapter) return;
+                await this.executeProactiveTurn(scope, adapter);
+            },
+            deps.logger.child({ mod: 'proactive' }),
+            deps.rng ?? (() => Math.random()),
+        );
+    }
+
+    public start(): void {
+        this.stopped = false;
+        this.proactive.start();
+    }
+
+    public stop(): void {
+        this.stopped = true;
+        this.proactive.stop();
+        this.coalescer.clearAll();
+        this.deps.coordinator.cancelAll();
+        this.scopeAdapters.clear();
+        this.scopeMeta.clear();
+    }
+
+    public buildHandoffSummary(scope: ConversationScope): string {
+        const recent = this.deps.archive.getRecentByScope(scope.scopeKey, 8);
+        if (recent.length === 0) return '';
+        return recent
+            .map(m => `[${m.createdAt.slice(11, 16)}] ${m.authorName}: ${m.content.slice(0, 180)}`)
+            .join('\n')
+            .slice(0, 2400);
+    }
+
+    /**
+     * Main inbound message pipeline.
+     * Scope allowlist & configurable non-chat message filters execute BEFORE archiving,
+     * user profiling, memory extraction, or LLM inference.
+     */
+    public async handleIncomingMessage(
+        ctx: IncomingMessageContext,
+    ): Promise<{ accepted: boolean; action: 'reply' | 'wait' | 'silent'; reason: string }> {
+        if (this.stopped) {
+            return { accepted: false, action: 'silent', reason: 'service_stopped' };
+        }
+        if (ctx.authorIsBot) {
+            return { accepted: false, action: 'silent', reason: 'author_is_bot' };
+        }
+
+        // 1. Pre-archive Guild / Channel Allowlist check
+        const policy = evaluateScopePolicy(ctx.scope, this.deps.config.discord, this.deps.config.security);
+        if (!policy.allowed) {
+            return { accepted: false, action: 'silent', reason: policy.reason ?? 'scope_not_allowed' };
+        }
+
+        // 2. Configurable non-chat message filter (before archive / memory / inference)
+        const content = ctx.content.slice(0, this.deps.config.security.maxMessageChars);
+        const ignoreCheck = shouldIgnoreNonChatMessage(content, this.ignoreRules);
+        if (ignoreCheck.ignored) {
+            return { accepted: false, action: 'silent', reason: ignoreCheck.reason ?? 'ignored_non_chat' };
+        }
+
+        // 3. Deduplicate message ID
+        if (!this.deps.coordinator.isNewMessage(ctx.messageId)) {
+            return { accepted: false, action: 'silent', reason: 'duplicate_message' };
+        }
+
+        this.scopeAdapters.set(ctx.scope.scopeKey, ctx.adapter);
+        this.scopeMeta.set(ctx.scope.scopeKey, {
+            guildName: ctx.guildName,
+            channelName: ctx.channelName,
+        });
+
+        // 4. Archive user message & update scoped user profile
+        const createdAtIso = new Date(ctx.nowMs).toISOString();
+        this.deps.archive.append({
+            discordMessageId: ctx.messageId,
+            scope: ctx.scope,
+            authorId: ctx.authorId,
+            authorName: ctx.authorName,
+            role: 'user',
+            content,
+            replyToMessageId: ctx.replyToMessageId,
+            mentionedUserIds: ctx.mentionedUserIds,
+            wasAddressed: ctx.mentionsBot || ctx.repliesToBot || ctx.scope.scopeType === 'dm',
+            createdAt: createdAtIso,
+        });
+        this.deps.profiles.touchUser(ctx.scope, ctx.authorId, ctx.authorName);
+
+        // 5. Online candidate extraction & MemoryGate ingestion
+        const candidates = extractMemoryCandidates({
+            scope: ctx.scope,
+            messageId: ctx.messageId,
+            authorId: ctx.authorId,
+            authorName: ctx.authorName,
+            content,
+            mentionedUserIds: ctx.mentionedUserIds,
+            botAliases: this.deps.config.bot.aliases,
+        });
+        for (const candidate of candidates) {
+            this.deps.memoryStore.ingestCandidate(ctx.scope, candidate);
+        }
+
+        // 6. Notify background Dreaming worker (non-blocking)
+        this.deps.dreaming.notifyMessage(ctx.scope);
+
+        // 7. Record in three-ledger group chatter state
+        const seqState = this.deps.chatter.recordUserMessage(ctx.scope.scopeKey, {
+            userId: ctx.authorId,
+            displayName: ctx.authorName,
+            content,
+            nowMs: ctx.nowMs,
+        });
+
+        // 8. Run low-cost Response Decision Engine
+        const decision = await this.decisionEngine.decide({
+            ...ctx,
+            content,
+        });
+
+        if (decision.action === 'silent') {
+            return { accepted: true, action: 'silent', reason: decision.reason };
+        }
+
+        const intent = decision.intent ?? 'addressed';
+        const queued = {
+            messageId: ctx.messageId,
+            authorId: ctx.authorId,
+            authorName: ctx.authorName,
+            content,
+            atMs: ctx.nowMs,
+            anchorSeq: seqState.anchorSeq,
+            replyToSummary: ctx.replyToSummary,
+            intent,
+        };
+
+        if (this.deps.config.groupChat.coalesceWindowMs === 0 && decision.action === 'reply') {
+            await this.executeBatchTurn(
+                {
+                    scope: ctx.scope,
+                    messages: [queued],
+                    intent,
+                    primaryMessageId: queued.messageId,
+                    primaryAuthorId: queued.authorId,
+                    primaryAnchorSeq: queued.anchorSeq,
+                    foldedCount: 0,
+                },
+                ctx.adapter,
+            );
+        } else {
+            this.coalescer.enqueue(ctx.scope, queued, decision.waitMs);
+        }
+
+        return { accepted: true, action: decision.action, reason: decision.reason };
+    }
+
+    public async executeBatchTurn(
+        batch: CoalescedBatch,
+        adapter: OutboundReplyAdapter,
+    ): Promise<{ sentBubbles: string[]; provider?: ProviderId; silent?: boolean }> {
+        const result = await this.deps.coordinator.runExclusive(batch.scope.scopeKey, async signal => {
+            const stopTyping = adapter.startTyping?.();
+            try {
+                const defaultProvider = this.deps.providerManager.getPrimaryProviderId();
+                const session = this.deps.sessions.getOrCreate(batch.scope, {
+                    provider: defaultProvider,
+                    model: this.deps.providerManager.getDefaultModelFor(defaultProvider),
+                    effort: this.deps.providerManager.getDefaultEffortFor(defaultProvider),
+                });
+
+                const participantIds = Array.from(new Set(batch.messages.map(m => m.authorId)));
+                const queryText = batch.messages.map(m => m.content).join('\n');
+                const ledger = this.deps.chatter.getOrCreate(batch.scope.scopeKey);
+                const recent = this.deps.archive.getRecentByScope(
+                    batch.scope.scopeKey,
+                    this.deps.config.memory.workingWindowSize,
+                );
+                const batchMsgIds = new Set(batch.messages.map(m => m.messageId));
+                const recentAmbient = recent
+                    .filter(m => !batchMsgIds.has(m.discordMessageId))
+                    .slice(-8);
+
+                const recalled = this.deps.retriever.retrieve({
+                    scope: batch.scope,
+                    queryText,
+                    participantUserIds: participantIds,
+                    activeTopics: ledger.activeTopic ? [ledger.activeTopic] : [],
+                    excludeMessageIds: recentAmbient.map(m => m.discordMessageId),
+                    sessionGeneration: session.generation,
+                    useDeltaLedger: !session.needsHandoff && this.deps.config.memory.enableDeltaLedger,
+                    nowMs: this.now(),
+                });
+
+                const profiles = this.deps.profiles.getProfilesForUsers(batch.scope, participantIds);
+                const handoffSummary = session.needsHandoff
+                    ? session.handoffSummary || this.buildHandoffSummary(batch.scope)
+                    : undefined;
+
+                const meta = this.scopeMeta.get(batch.scope.scopeKey);
+                const nowMs = this.now();
+                const systemPrompt = this.deps.persona.buildSystemPrompt();
+                const buildUserPrompt = (extraHandoff?: string): string =>
+                    this.deps.persona.buildTurnUserPrompt({
+                        scope: batch.scope,
+                        nowIso: new Date(nowMs).toISOString(),
+                        timezone: this.deps.config.bot.timezone,
+                        guildName: meta?.guildName,
+                        channelName: meta?.channelName,
+                        activeTopic: ledger.activeTopic,
+                        intent: batch.intent,
+                        participants: profiles.map(p => ({
+                            userId: p.userId,
+                            displayName: p.displayName,
+                            summary: p.summary,
+                        })),
+                        recalledMemories: recalled.map(r => ({
+                            id: r.memory.id,
+                            tier: r.memory.tier,
+                            category: r.memory.category,
+                            content: r.memory.content,
+                            epistemicStatus: r.memory.epistemicStatus,
+                            updatedAt: r.memory.updatedAt,
+                        })),
+                        handoffSummary: extraHandoff ?? handoffSummary,
+                        recentContextLines: recentAmbient.map(
+                            m => `${m.authorName}: ${m.content.slice(0, 200)}`,
+                        ),
+                        incomingMessages: batch.messages.map(m => ({
+                            messageId: m.messageId,
+                            authorName: m.authorName,
+                            authorId: m.authorId,
+                            content: m.content,
+                            relativeTime:
+                                batch.intent === 'backlog' ? formatRelativeTime(nowMs - m.atMs) : undefined,
+                            replyToSummary: m.replyToSummary,
+                        })),
+                    });
+
+                const sendRes = await this.deps.providerManager.sendWithFallback({
+                    preferredProvider: session.activeProvider,
+                    request: {
+                        scopeKey: batch.scope.scopeKey,
+                        providerSessionId: session.providerSessionId ?? undefined,
+                        systemPrompt,
+                        userPrompt: buildUserPrompt(),
+                        model: session.model ?? this.deps.providerManager.getDefaultModelFor(session.activeProvider),
+                        effort: session.effort ?? this.deps.providerManager.getDefaultEffortFor(session.activeProvider),
+                        purpose: 'chat',
+                    },
+                    signal,
+                    onFallbackSwitch: nextProvider => ({
+                        providerSessionId: undefined,
+                        model: this.deps.providerManager.getDefaultModelFor(nextProvider),
+                        effort: this.deps.providerManager.getDefaultEffortFor(nextProvider),
+                        userPrompt: buildUserPrompt(this.buildHandoffSummary(batch.scope)),
+                    }),
+                });
+
+                this.deps.sessions.updateAfterTurn({
+                    scopeKey: batch.scope.scopeKey,
+                    activeProvider: sendRes.provider,
+                    providerSessionId: sendRes.providerSessionId,
+                    model: sendRes.model,
+                });
+
+                const formatted = formatDiscordReply(sendRes.text, {
+                    maxBubbles: this.deps.config.groupChat.maxBubblesPerReply,
+                    previousReply: ledger.lastBotReplyText,
+                    targetUserId: batch.primaryAuthorId,
+                    nowMs: this.now(),
+                });
+
+                if (formatted.silent) {
+                    this.deps.logger.debug('Reply suppressed by formatter', {
+                        scopeKey: batch.scope.scopeKey,
+                        reason: formatted.reason,
+                    });
+                    return { sentBubbles: [], provider: sendRes.provider, silent: true };
+                }
+
+                const shouldQuote =
+                    batch.intent === 'addressed' &&
+                    this.deps.chatter.shouldQuoteTarget(batch.scope.scopeKey, batch.primaryAnchorSeq);
+
+                const sentBubbles: string[] = [];
+                for (let i = 0; i < formatted.bubbles.length; i++) {
+                    if (signal.aborted) break;
+                    const bubble = formatted.bubbles[i]!;
+                    const sentId = await adapter.sendBubble(bubble, {
+                        replyToMessageId: i === 0 && shouldQuote ? batch.primaryMessageId : undefined,
+                    });
+                    sentBubbles.push(bubble);
+
+                    const persistedMsgId =
+                        typeof sentId === 'string' && sentId.length > 0
+                            ? sentId
+                            : `bot-${batch.primaryMessageId}-${i}-${this.now()}`;
+
+                    // Persist AI outbound message ownership so replies to THIS message are recognized as ours!
+                    if (typeof sentId === 'string' && sentId.length > 0) {
+                        this.deps.outboundMessages.recordSentMessage({
+                            discordMessageId: sentId,
+                            scopeKey: batch.scope.scopeKey,
+                            channelId: batch.scope.threadId ?? batch.scope.channelId ?? batch.scope.scopeKey,
+                            guildId: batch.scope.guildId ?? null,
+                            retentionDays: this.deps.config.discord.outboundMessageRetentionDays,
+                            createdAt: new Date(this.now()).toISOString(),
+                        });
+                    }
+
+                    this.deps.archive.append({
+                        discordMessageId: persistedMsgId,
+                        scope: batch.scope,
+                        authorId: 'bot',
+                        authorName: this.deps.config.bot.name,
+                        role: 'assistant',
+                        content: bubble,
+                        replyToMessageId: i === 0 ? batch.primaryMessageId : undefined,
+                        createdAt: new Date(this.now()).toISOString(),
+                    });
+
+                    if (i < formatted.bubbles.length - 1 && this.deps.config.groupChat.bubbleDelayMs > 0) {
+                        await sleep(this.deps.config.groupChat.bubbleDelayMs);
+                    }
+                }
+
+                if (sentBubbles.length > 0) {
+                    this.deps.chatter.recordBotReply(batch.scope.scopeKey, {
+                        replyText: formatted.rawClean,
+                        targetUserId: batch.primaryAuthorId,
+                        intent: batch.intent,
+                        nowMs: this.now(),
+                    });
+                }
+
+                return { sentBubbles, provider: sendRes.provider, silent: false };
+            } catch (err) {
+                if (err instanceof ProviderError && err.code === 'CANCELLED') {
+                    this.deps.logger.info('Turn cancelled by user', { scopeKey: batch.scope.scopeKey });
+                    return { sentBubbles: [], silent: true };
+                }
+                this.deps.logger.error('Turn execution failed', err);
+                if (batch.intent === 'direct' || batch.intent === 'addressed') {
+                    const fallbackId = await adapter.sendBubble(
+                        '剛剛腦袋突然斷線了一下，晚點再試或請管理員看一下 `/status` 狀態。',
+                        { replyToMessageId: batch.primaryMessageId },
+                    );
+                    if (typeof fallbackId === 'string' && fallbackId.length > 0) {
+                        this.deps.outboundMessages.recordSentMessage({
+                            discordMessageId: fallbackId,
+                            scopeKey: batch.scope.scopeKey,
+                            channelId: batch.scope.threadId ?? batch.scope.channelId ?? batch.scope.scopeKey,
+                            guildId: batch.scope.guildId ?? null,
+                            retentionDays: this.deps.config.discord.outboundMessageRetentionDays,
+                            createdAt: new Date(this.now()).toISOString(),
+                        });
+                    }
+                }
+                return { sentBubbles: [], silent: true };
+            } finally {
+                stopTyping?.();
+            }
+        });
+
+        this.coalescer.flushIfHeld(batch.scope.scopeKey);
+        return result;
+    }
+
+    public async executeProactiveTurn(
+        scope: ConversationScope,
+        adapter: OutboundReplyAdapter,
+    ): Promise<boolean> {
+        if (this.deps.coordinator.isBusy(scope.scopeKey)) return false;
+
+        return this.deps.coordinator.runExclusive(scope.scopeKey, async signal => {
+            const defaultProvider = this.deps.providerManager.getPrimaryProviderId();
+            const session = this.deps.sessions.getOrCreate(scope, {
+                provider: defaultProvider,
+                model: this.deps.providerManager.getDefaultModelFor(defaultProvider),
+                effort: this.deps.providerManager.getDefaultEffortFor(defaultProvider),
+            });
+            const recent = this.deps.archive.getRecentByScope(scope.scopeKey, 10);
+            if (recent.length === 0) return false;
+
+            const ledger = this.deps.chatter.getOrCreate(scope.scopeKey);
+            const queryText = recent.map(m => m.content).join('\n');
+            const recalled = this.deps.retriever.retrieve({
+                scope,
+                queryText,
+                activeTopics: ledger.activeTopic ? [ledger.activeTopic] : [],
+                topK: 4,
+                useDeltaLedger: false,
+                nowMs: this.now(),
+            });
+
+            const meta = this.scopeMeta.get(scope.scopeKey);
+            const userPrompt = this.deps.persona.buildTurnUserPrompt({
+                scope,
+                nowIso: new Date(this.now()).toISOString(),
+                timezone: this.deps.config.bot.timezone,
+                guildName: meta?.guildName,
+                channelName: meta?.channelName,
+                activeTopic: ledger.activeTopic,
+                intent: 'proactive',
+                recalledMemories: recalled.map(r => ({
+                    id: r.memory.id,
+                    tier: r.memory.tier,
+                    category: r.memory.category,
+                    content: r.memory.content,
+                    epistemicStatus: r.memory.epistemicStatus,
+                    updatedAt: r.memory.updatedAt,
+                })),
+                recentContextLines: recent.map(m => `${m.authorName}: ${m.content.slice(0, 160)}`),
+                incomingMessages: [
+                    {
+                        messageId: 'proactive',
+                        authorName: '系統提示',
+                        authorId: 'system',
+                        content: '頻道安靜了一段時間，可視氣氛輕鬆接續先前的話題，若不適合則回覆 [SILENT]。',
+                    },
+                ],
+            });
+
+            const res = await this.deps.providerManager.sendWithFallback({
+                preferredProvider: session.activeProvider,
+                request: {
+                    scopeKey: scope.scopeKey,
+                    providerSessionId: session.providerSessionId ?? undefined,
+                    systemPrompt: this.deps.persona.buildSystemPrompt(),
+                    userPrompt,
+                    model: session.model ?? this.deps.providerManager.getDefaultModelFor(session.activeProvider),
+                    effort: session.effort ?? this.deps.providerManager.getDefaultEffortFor(session.activeProvider),
+                    purpose: 'chat',
+                },
+                signal,
+            });
+
+            this.deps.sessions.updateAfterTurn({
+                scopeKey: scope.scopeKey,
+                activeProvider: res.provider,
+                providerSessionId: res.providerSessionId,
+                model: res.model,
+            });
+
+            const formatted = formatDiscordReply(res.text, { maxBubbles: 2 });
+            if (formatted.silent || formatted.bubbles.length === 0) return false;
+
+            for (const bubble of formatted.bubbles) {
+                const sentId = await adapter.sendBubble(bubble, {});
+                if (typeof sentId === 'string' && sentId.length > 0) {
+                    this.deps.outboundMessages.recordSentMessage({
+                        discordMessageId: sentId,
+                        scopeKey: scope.scopeKey,
+                        channelId: scope.threadId ?? scope.channelId ?? scope.scopeKey,
+                        guildId: scope.guildId ?? null,
+                        retentionDays: this.deps.config.discord.outboundMessageRetentionDays,
+                        createdAt: new Date(this.now()).toISOString(),
+                    });
+                }
+            }
+            this.deps.chatter.recordBotReply(scope.scopeKey, {
+                replyText: formatted.rawClean,
+                intent: 'proactive',
+                nowMs: this.now(),
+            });
+            return true;
+        });
+    }
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise(resolve => {
+        const timer = setTimeout(resolve, ms);
+        timer.unref();
+    });
+}

@@ -34,6 +34,8 @@ PRAGMA temp_store = MEMORY;
 12. `dreaming_runs` — 背景記憶整理（Dreaming）執行紀錄、Watermark 與來源 SHA-256 指紋
 13. `provider_usage_logs` — Provider 呼叫次數、Token 用量、延遲、錯誤與額度耗盡紀錄
 14. `audit_logs` — 管理指令、記憶刪除、安全攔截審計日誌
+15. `command_ownership`（Migration `002`）— 多後端共用 Bot Token 的 Slash Command 所有權與定義雜湊追蹤
+16. `ai_outbound_messages`（Migration `002`）— 本 AI 後端發出的 Discord 訊息 ID 所有權持久化（避免誤判其他後端訊息之 Reply Trigger）
 
 ---
 

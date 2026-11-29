@@ -1,24 +1,28 @@
 {
   "name": "discord-bot-llm",
-  "version": "0.1.0",
-  "description": "Long-running multi-agent Discord AI chat bot with persistent persona, scoped long-term memory (SQLite + FTS5), dreaming consolidation, and natural group chat behavior.",
+  "version": "0.2.0",
+  "description": "Long-running multi-agent Discord AI chat bot with persistent persona, scoped long-term memory (SQLite + FTS5), dreaming consolidation, natural group chat, and multi-backend coexistence.",
   "type": "module",
   "private": true,
+  "main": "dist/index.js",
   "engines": {
     "node": ">=22.13.0"
   },
   "scripts": {
-    "dev": "tsx src/index.ts",
-    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "build": "rm -rf dist && tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
+    "check:architecture": "node scripts/check-architecture.mjs",
+    "check:production": "npm run build && node scripts/check-production.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
-    "migrate": "tsx src/db/cli-migrate.ts"
+    "migrate": "tsx src/shared/db/cliMigrate.ts"
   },
   "dependencies": {
     "discord.js": "^14.18.0",
     "dotenv": "^16.4.7",
+    "winston": "^3.17.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {

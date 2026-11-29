@@ -1,4 +1,19 @@
 {
+  "discord": {
+    "commandScope": "auto",
+    "commandGuildIds": [],
+    "commandPrefix": "",
+    "commandOwnerId": "discord-bot-llm",
+    "commandConflictPolicy": "skip",
+    "commandSyncDelayMs": 150,
+    "interactionNamespace": "llm",
+    "allowedGuildIds": [],
+    "allowedChannelIds": [],
+    "ignoredChannelIds": [],
+    "ignoreMessagePrefixes": [],
+    "ignoreMessagePatterns": [],
+    "outboundMessageRetentionDays": 90
+  },
   "bot": {
     "name": "小光",
     "aliases": ["小光", "Hikari", "阿光"],
@@ -87,5 +102,9 @@
     "maxMessageChars": 4000,
     "maxConcurrentTurns": 4,
     "allowDm": true
+  },
+  "logging": {
+    "level": "info",
+    "enableFile": true
   }
 }
