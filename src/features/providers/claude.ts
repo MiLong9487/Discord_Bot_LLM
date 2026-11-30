@@ -19,8 +19,28 @@ import {
   type UsageStats,
 } from './types.js';
 
-const CLAUDE_DISALLOWED_TOOLS =
+const CLAUDE_DISALLOWED_TOOLS_ALL =
   'Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Task,Agent,TodoWrite';
+const CLAUDE_DISALLOWED_TOOLS_EXCEPT_SEARCH =
+  'Bash,Edit,Write,Read,Glob,Grep,WebFetch,NotebookEdit,Task,Agent,TodoWrite';
+
+/**
+ * Builds strict Claude Code CLI tool-restriction arguments.
+ * Host/file/shell/WebFetch/agent tools are ALWAYS disallowed; WebSearch is enabled ONLY when opted in.
+ */
+export function buildClaudeToolArgs(allowWebSearch: boolean): string[] {
+  if (allowWebSearch) {
+    return [
+      '--tools',
+      'WebSearch',
+      '--allowedTools',
+      'WebSearch',
+      '--disallowedTools',
+      CLAUDE_DISALLOWED_TOOLS_EXCEPT_SEARCH,
+    ];
+  }
+  return ['--tools', '', '--disallowedTools', CLAUDE_DISALLOWED_TOOLS_ALL];
+}
 
 export class ClaudeCodeProvider implements AgentProvider {
   public readonly id = 'claude' as const;
@@ -109,6 +129,8 @@ export class ClaudeCodeProvider implements AgentProvider {
     const timeoutMs = request.timeoutMs ?? this.config.providers.timeoutMs;
     const model = request.model || this.config.providers.claude.defaultModel || 'sonnet';
 
+    const allowWebSearch = request.allowWebSearch === true && request.purpose === 'chat';
+
     const args: string[] = [
       '-p',
       request.userPrompt,
@@ -116,10 +138,7 @@ export class ClaudeCodeProvider implements AgentProvider {
       'stream-json',
       '--verbose',
       '--include-partial-messages',
-      '--tools',
-      '',
-      '--disallowedTools',
-      CLAUDE_DISALLOWED_TOOLS,
+      ...buildClaudeToolArgs(allowWebSearch),
       '--permission-mode',
       'dontAsk',
       '--disable-slash-commands',

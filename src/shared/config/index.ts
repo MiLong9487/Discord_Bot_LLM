@@ -90,6 +90,8 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     const commandGuildIds = parseCsv(env.DISCORD_COMMAND_GUILD_IDS);
     const ignorePrefixes = parseCsv(env.DISCORD_IGNORE_MESSAGE_PREFIXES);
     const ignorePatterns = parseCsv(env.DISCORD_IGNORE_MESSAGE_PATTERNS);
+    const allowedLinkDomains = parseCsv(env.CHAT_LINK_ALLOWED_DOMAINS);
+    const blockedLinkDomains = parseCsv(env.CHAT_LINK_BLOCKED_DOMAINS);
 
     const envOverlay: Record<string, unknown> = {
         discord: {
@@ -150,6 +152,15 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
         },
         security: {
             adminUserIds: adminIdsFromEnv.length > 0 ? adminIdsFromEnv : undefined,
+        },
+        tools: {
+            webSearch: parseBoolEnv(env.CHAT_WEB_SEARCH),
+            readLinks: parseBoolEnv(env.CHAT_READ_LINKS),
+            maxLinksPerTurn: parseIntEnv(env.CHAT_MAX_LINKS_PER_TURN),
+            linkMaxChars: parseIntEnv(env.CHAT_LINK_MAX_CHARS),
+            linkTimeoutMs: parseIntEnv(env.CHAT_LINK_TIMEOUT_MS),
+            allowedLinkDomains: allowedLinkDomains.length > 0 ? allowedLinkDomains : undefined,
+            blockedLinkDomains: blockedLinkDomains.length > 0 ? blockedLinkDomains : undefined,
         },
         logging: {
             level: env.LOG_LEVEL || undefined,

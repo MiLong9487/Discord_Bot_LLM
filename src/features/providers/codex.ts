@@ -20,6 +20,14 @@ import {
   type UsageStats,
 } from './types.js';
 
+/**
+ * Builds Codex CLI web_search configuration override flags.
+ * Always keeps read-only sandbox and never-approve policies intact.
+ */
+export function buildCodexWebSearchArgs(allowWebSearch: boolean): string[] {
+  return ['-c', allowWebSearch ? 'web_search="live"' : 'web_search="disabled"'];
+}
+
 export class CodexProvider implements AgentProvider {
   public readonly id = 'codex' as const;
   public readonly displayName = 'OpenAI Codex';
@@ -136,10 +144,12 @@ export class CodexProvider implements AgentProvider {
       rejectTurn = rej;
     });
 
+    const allowWebSearch = request.allowWebSearch === true && request.purpose === 'chat';
+
     const client = new StdioJsonRpcClient(
       this.id,
       this.config.providers.codex.binary,
-      ['app-server', '--stdio', '-c', 'features.hooks=false'],
+      ['app-server', '--stdio', '-c', 'features.hooks=false', ...buildCodexWebSearchArgs(allowWebSearch)],
       this.sandboxCwd,
       env,
       (method, params) => {
@@ -306,6 +316,8 @@ export class CodexProvider implements AgentProvider {
       ? ['exec', 'resume', request.providerSessionId]
       : ['exec'];
 
+    const allowWebSearch = request.allowWebSearch === true && request.purpose === 'chat';
+
     args.push(
       '--json',
       '--sandbox',
@@ -315,6 +327,7 @@ export class CodexProvider implements AgentProvider {
       'approval_policy="never"',
       '-c',
       'features.hooks=false',
+      ...buildCodexWebSearchArgs(allowWebSearch),
     );
     if (model) args.push('--model', model);
     if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);

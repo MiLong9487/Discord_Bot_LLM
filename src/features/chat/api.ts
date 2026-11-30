@@ -40,6 +40,14 @@ export {
     type TriggerAnalysisResult,
 } from './messageFilter.js';
 export {
+    extractHttpUrls,
+    fetchSafeLinkedPages,
+    stripHtmlToReadableText,
+    type FetchLike,
+    type FetchSafeLinkedPagesOptions,
+    type LinkedPageSummary,
+} from './linkReader.js';
+export {
     ConversationService,
     type ConversationServiceDependencies,
     type IncomingMessageContext,

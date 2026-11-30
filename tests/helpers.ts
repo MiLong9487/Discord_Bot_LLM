@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createAppRuntime, type AppRuntime } from '../src/app/runtime.js';
-import type { OutboundReplyAdapter } from '../src/features/chat/api.js';
+import type { FetchLike, OutboundReplyAdapter } from '../src/features/chat/api.js';
 import { MockProvider, type AgentProvider } from '../src/features/providers/api.js';
 import { loadConfig, type AppConfig } from '../src/shared/config/index.js';
 import { BotDatabase } from '../src/shared/db/database.js';
 import { createSilentLogger } from '../src/shared/logging/index.js';
+import type { HostnameLookupFn } from '../src/shared/security/index.js';
 
 export interface TestHarness {
     tmpDir: string;
@@ -62,6 +63,9 @@ export function createTestHarness(options: {
     rng?: () => number;
     useLlmDreaming?: boolean;
     discordOverrides?: Partial<AppConfig['discord']>;
+    toolsOverrides?: Partial<AppConfig['tools']>;
+    fetchImpl?: FetchLike;
+    urlLookup?: HostnameLookupFn;
 } = {}): TestHarness {
     const ownsTmpDir = !options.tmpDir;
     const tmpDir = options.tmpDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-test-'));
@@ -103,6 +107,10 @@ export function createTestHarness(options: {
             ...base.discord,
             ...options.discordOverrides,
         },
+        tools: {
+            ...base.tools,
+            ...options.toolsOverrides,
+        },
         groupChat: {
             ...base.groupChat,
             coalesceWindowMs: options.coalesceWindowMs ?? 0,
@@ -126,6 +134,8 @@ export function createTestHarness(options: {
         now: options.now,
         rng: options.rng,
         useLlmDreaming: options.useLlmDreaming ?? false,
+        fetchImpl: options.fetchImpl,
+        urlLookup: options.urlLookup,
     });
 
     return {

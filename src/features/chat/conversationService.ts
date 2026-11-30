@@ -1,6 +1,6 @@
 import type { AppConfig, ProviderId } from '../../shared/config/schema.js';
 import type { AppLogger } from '../../shared/logging/index.js';
-import type { ConversationScope } from '../../shared/security/scope.js';
+import type { ConversationScope, HostnameLookupFn } from '../../shared/security/index.js';
 import type { DreamingWorker } from '../dreaming/api.js';
 import {
     extractMemoryCandidates,
@@ -19,6 +19,12 @@ import {
     type CoalescedBatch,
 } from './coalescer.js';
 import { ResponseDecisionEngine, type IncomingChatEvent } from './decisionEngine.js';
+import {
+    extractHttpUrls,
+    fetchSafeLinkedPages,
+    type FetchLike,
+    type LinkedPageSummary,
+} from './linkReader.js';
 import {
     compileMessageIgnoreRules,
     evaluateScopePolicy,
@@ -58,6 +64,8 @@ export interface ConversationServiceDependencies {
     db: import('../../shared/db/database.js').BotDatabase;
     now?: () => number;
     rng?: () => number;
+    fetchImpl?: FetchLike;
+    urlLookup?: HostnameLookupFn;
     onProactiveAdapter?: (scope: ConversationScope) => OutboundReplyAdapter | null;
 }
 
@@ -105,6 +113,7 @@ export class ConversationService {
                             effort: 'low',
                             timeoutMs: 12_000,
                             purpose: 'decision_gate',
+                            allowWebSearch: false,
                         },
                     });
                     return /^\s*YES\b/i.test(res.text);
@@ -343,7 +352,28 @@ export class ConversationService {
 
                 const meta = this.scopeMeta.get(batch.scope.scopeKey);
                 const nowMs = this.now();
-                const systemPrompt = this.deps.persona.buildSystemPrompt();
+                const systemPrompt = this.deps.persona.buildSystemPrompt({
+                    webSearch: this.deps.config.tools.webSearch,
+                    readLinks: this.deps.config.tools.readLinks,
+                });
+
+                let linkedPages: LinkedPageSummary[] = [];
+                if (this.deps.config.tools.readLinks) {
+                    const urls = extractHttpUrls(queryText, this.deps.config.tools.maxLinksPerTurn);
+                    if (urls.length > 0) {
+                        linkedPages = await fetchSafeLinkedPages(urls, {
+                            timeoutMs: this.deps.config.tools.linkTimeoutMs,
+                            maxChars: this.deps.config.tools.linkMaxChars,
+                            allowedDomains: this.deps.config.tools.allowedLinkDomains,
+                            blockedDomains: this.deps.config.tools.blockedLinkDomains,
+                            fetchImpl: this.deps.fetchImpl,
+                            lookup: this.deps.urlLookup,
+                            logger: this.deps.logger.child({ mod: 'linkReader' }),
+                            signal,
+                        });
+                    }
+                }
+
                 const buildUserPrompt = (extraHandoff?: string): string =>
                     this.deps.persona.buildTurnUserPrompt({
                         scope: batch.scope,
@@ -370,6 +400,7 @@ export class ConversationService {
                         recentContextLines: recentAmbient.map(
                             m => `${m.authorName}: ${m.content.slice(0, 200)}`,
                         ),
+                        linkedPages: linkedPages.length > 0 ? linkedPages : undefined,
                         incomingMessages: batch.messages.map(m => ({
                             messageId: m.messageId,
                             authorName: m.authorName,
@@ -391,6 +422,7 @@ export class ConversationService {
                         model: session.model ?? this.deps.providerManager.getDefaultModelFor(session.activeProvider),
                         effort: session.effort ?? this.deps.providerManager.getDefaultEffortFor(session.activeProvider),
                         purpose: 'chat',
+                        allowWebSearch: this.deps.config.tools.webSearch,
                     },
                     signal,
                     onFallbackSwitch: nextProvider => ({
@@ -571,11 +603,15 @@ export class ConversationService {
                 request: {
                     scopeKey: scope.scopeKey,
                     providerSessionId: session.providerSessionId ?? undefined,
-                    systemPrompt: this.deps.persona.buildSystemPrompt(),
+                    systemPrompt: this.deps.persona.buildSystemPrompt({
+                        webSearch: this.deps.config.tools.webSearch,
+                        readLinks: this.deps.config.tools.readLinks,
+                    }),
                     userPrompt,
                     model: session.model ?? this.deps.providerManager.getDefaultModelFor(session.activeProvider),
                     effort: session.effort ?? this.deps.providerManager.getDefaultEffortFor(session.activeProvider),
                     purpose: 'chat',
+                    allowWebSearch: false,
                 },
                 signal,
             });

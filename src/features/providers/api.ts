@@ -7,8 +7,8 @@ import { MockProvider } from './mock.js';
 import type { AgentProvider } from './types.js';
 
 export { AntigravityProvider } from './antigravity.js';
-export { ClaudeCodeProvider } from './claude.js';
-export { CodexProvider } from './codex.js';
+export { buildClaudeToolArgs, ClaudeCodeProvider } from './claude.js';
+export { buildCodexWebSearchArgs, CodexProvider } from './codex.js';
 export { MockProvider, type MockProviderOptions, type MockResponder, type RecordedProviderCall } from './mock.js';
 export { ProviderManager, type ProviderHealthState, type SendWithFallbackOptions } from './manager.js';
 export {

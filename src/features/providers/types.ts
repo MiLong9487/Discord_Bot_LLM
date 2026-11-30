@@ -92,6 +92,7 @@ export interface SendMessageRequest {
   effort?: ReasoningEffort;
   timeoutMs?: number;
   purpose?: 'chat' | 'decision_gate' | 'dreaming' | 'probe';
+  allowWebSearch?: boolean;
   jsonSchema?: Record<string, unknown>;
 }
 

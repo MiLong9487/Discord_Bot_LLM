@@ -34,6 +34,7 @@ export function executeStatusAction(ctx: StatusCommandContext, scope: Conversati
         `- 本 Scope：\`${scope.scopeKey}\` | Session 世代：${session?.generation ?? 0} | 回合數：${session?.turnCount ?? 0}`,
         `- 可見長期記憶：${visibleMemories.length} 筆 | 待背景整理訊息：${undreamed} 條 | AI 訊息所有權紀錄：${ctx.outboundMessages.count()} 筆`,
         `- SQLite FTS5：${ctx.db.checkFts5() ? '✅ 啟用（trigram + unicode61）' : '❌ 異常'}`,
+        `- 聯網選項：上網搜尋 ${ctx.config.tools.webSearch ? '✅ 開啟' : '⛔ 關閉'} | 讀取連結 ${ctx.config.tools.readLinks ? '✅ 開啟' : '⛔ 關閉'}`,
         `- Provider 健康：${providers.map(p => `${p.id}:${p.availability.available ? (p.cooldownUntilMs > ctx.now() ? 'cooldown' : 'ok') : 'down'}`).join(', ')}`,
     ];
     return lines.join('\n');

@@ -1,4 +1,9 @@
-import { ConversationService, GroupChatterState, type OutboundReplyAdapter } from '../features/chat/api.js';
+import {
+    ConversationService,
+    GroupChatterState,
+    type FetchLike,
+    type OutboundReplyAdapter,
+} from '../features/chat/api.js';
 import { DreamingWorker } from '../features/dreaming/api.js';
 import { MemoryRetriever, MemoryStore, UserProfileStore } from '../features/memory/api.js';
 import { CommandOwnershipStore, OutboundMessageStore } from '../features/multiBackend/api.js';
@@ -8,7 +13,7 @@ import { ConversationArchive, SessionCoordinator, SessionStore } from '../featur
 import type { AppConfig } from '../shared/config/index.js';
 import { BotDatabase } from '../shared/db/database.js';
 import defaultLogger, { type AppLogger } from '../shared/logging/index.js';
-import type { ConversationScope } from '../shared/security/scope.js';
+import type { ConversationScope, HostnameLookupFn } from '../shared/security/index.js';
 
 export interface AppRuntime {
     readonly config: AppConfig;
@@ -41,6 +46,8 @@ export interface CreateAppRuntimeOptions {
     now?: () => number;
     rng?: () => number;
     useLlmDreaming?: boolean;
+    fetchImpl?: FetchLike;
+    urlLookup?: HostnameLookupFn;
     onProactiveAdapter?: (scope: ConversationScope) => OutboundReplyAdapter | null;
 }
 
@@ -109,6 +116,8 @@ export function createAppRuntime(options: CreateAppRuntimeOptions): AppRuntime {
         db,
         now,
         rng: options.rng,
+        fetchImpl: options.fetchImpl,
+        urlLookup: options.urlLookup,
         onProactiveAdapter: options.onProactiveAdapter,
     });
 

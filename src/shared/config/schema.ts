@@ -161,6 +161,17 @@ export const AppConfigSchema = z.object({
             allowDm: z.boolean().default(true),
         })
         .default({}),
+    tools: z
+        .object({
+            webSearch: z.boolean().default(false),
+            readLinks: z.boolean().default(false),
+            maxLinksPerTurn: z.number().int().min(1).max(5).default(2),
+            linkMaxChars: z.number().int().min(200).max(8000).default(1800),
+            linkTimeoutMs: z.number().int().min(1000).max(30_000).default(8000),
+            allowedLinkDomains: z.array(z.string().min(1)).default([]),
+            blockedLinkDomains: z.array(z.string().min(1)).default([]),
+        })
+        .default({}),
     logging: z
         .object({
             level: LogLevelSchema.default('info'),

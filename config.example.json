@@ -103,6 +103,15 @@
     "maxConcurrentTurns": 4,
     "allowDm": true
   },
+  "tools": {
+    "webSearch": false,
+    "readLinks": false,
+    "maxLinksPerTurn": 2,
+    "linkMaxChars": 1800,
+    "linkTimeoutMs": 8000,
+    "allowedLinkDomains": [],
+    "blockedLinkDomains": []
+  },
   "logging": {
     "level": "info",
     "enableFile": true

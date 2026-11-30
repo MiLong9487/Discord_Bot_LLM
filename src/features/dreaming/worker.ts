@@ -294,6 +294,7 @@ export class DreamingWorker {
           effort: this.config.dreaming.effort,
           timeoutMs: 45_000,
           purpose: 'dreaming',
+          allowWebSearch: false,
         },
       });
       const jsonStr = extractFirstJsonObject(res.text);

@@ -242,6 +242,11 @@ export class AntigravityProvider implements AgentProvider {
           if (typeof step.conversation_id === 'string' && step.conversation_id.length > 0) {
             conversationId = step.conversation_id;
           }
+          if (step.step_type === 'tool' && step.tool_name === 'search_web' && step.state === 'DONE') {
+            this.logger.debug('Antigravity search_web tool completed', {
+              durationSeconds: step.duration_seconds,
+            });
+          }
           if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
             streamedText += step.text_delta;
             callbacks?.onTextDelta?.(step.text_delta);
