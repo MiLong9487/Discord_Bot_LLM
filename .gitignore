@@ -3,6 +3,7 @@ dist/
 data/
 runtime/
 logs/
+config/
 config.json
 .env
 .env.*

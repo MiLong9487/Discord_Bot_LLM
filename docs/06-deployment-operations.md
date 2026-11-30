@@ -28,7 +28,8 @@
 npm ci
 cp .env.example .env
 cp config.example.json config.json
-# 編輯 .env 與 config.json
+cp -r config.example config
+# 編輯 .env、config.json 與 config/persona/{SOUL,IDENTITY,BEHAVIOR}.md
 
 npm run migrate
 npm run typecheck

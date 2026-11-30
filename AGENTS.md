@@ -88,7 +88,7 @@ scripts/
 
 1. **記憶獨立於 Provider Session**：長期記憶、人物檔案與歸檔由 SQLite 管理；`/reset` 與 Provider 切換必須保留記憶與人格並注入 Handoff Context。
 2. **Scope 隔離由程式碼強制執行**：任何讀取 `memories`/`messages`/`user_profiles`/`memory_events` 查詢須經 `resolveReadableScopes(scope)` 綁定 SQL `WHERE`；DM Scope 絕不可寫入或外洩至 Guild 或其他使用者。
-3. **人格檔案唯讀與不可覆寫**：`config/persona/{SOUL,IDENTITY,BEHAVIOR}.md` 與資料目錄隔離，僅全域管理員可修改。
+3. **人格檔案唯讀與不可覆寫**：`config/persona/{SOUL,IDENTITY,BEHAVIOR}.md`（本機自訂檔位於 gitignored 的 `config/`，範本置於 `config.example/persona/`）與資料目錄隔離，僅全域管理員可修改。
 4. **一般聊天雙層工具封鎖**：外部 Agent 子程序須禁用/拒絕 Shell、檔案、網路與未授權 MCP；空隔離 `cwd`；白名單 `env`（絕不傳 `DISCORD_TOKEN`、`ADMIN_USER_IDS`）；Unix `detached: true` + `-pid` Process Group 回收。
 5. **Memory Gate 與級聯遺忘**：模型不得直寫 SQLite；所有寫入經 `SecretFilter` 與 `memory_disabled` 檢查；刪除記憶須同交易清除 FTS5、重建 `user_profiles.summary` 並級聯清理受影響之衍生摘要與 `memory_events`。
 6. **不可信輸入邊界與 KV-Cache 分離**：所有 Discord 訊息、歷史記憶與檔案以 XML 邊界框轉義並置於動態回合負載，維持系統前綴位元組穩定。

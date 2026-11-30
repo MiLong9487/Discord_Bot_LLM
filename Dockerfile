@@ -21,7 +21,7 @@ COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
-COPY config ./config
+COPY config.example ./config
 COPY config.example.json ./.env.example ./
 
 RUN mkdir -p /app/data /app/runtime/sandbox-cwd /app/logs && \

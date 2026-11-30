@@ -118,10 +118,13 @@ describe('Acceptance Criteria: Persistence, Reset, Cross-Provider & Concurrency'
         });
 
         expect(codex.calls.length).toBe(2);
+        const firstCall = codex.calls[0]!;
         const secondCall = codex.calls[1]!;
         expect(secondCall.request.providerSessionId).toBeUndefined();
-        expect(secondCall.request.systemPrompt).toContain('SOUL');
-        expect(secondCall.request.systemPrompt).toContain('小光');
+        expect(secondCall.request.systemPrompt).toBe(firstCall.request.systemPrompt);
+        expect(secondCall.request.systemPrompt).toContain('=== IDENTITY ===');
+        expect(secondCall.request.systemPrompt).toContain('=== SOUL ===');
+        expect(secondCall.request.systemPrompt).toContain('=== BEHAVIOR ===');
         expect(secondCall.request.userPrompt).toContain('麻糬');
         expect(secondCall.sessionId).not.toBe(beforeReset.providerSessionId);
 

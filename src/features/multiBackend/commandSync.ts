@@ -108,7 +108,6 @@ async function pace(delayMs: number, signal?: AbortSignal): Promise<void> {
             signal?.removeEventListener('abort', onAbort);
             resolve();
         }, delayMs);
-        timer.unref();
         signal?.addEventListener('abort', onAbort, { once: true });
     });
 }

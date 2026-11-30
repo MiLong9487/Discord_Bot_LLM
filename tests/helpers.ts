@@ -72,7 +72,7 @@ export function createTestHarness(options: {
     fs.mkdirSync(personaDir, { recursive: true });
     fs.mkdirSync(sandboxCwd, { recursive: true });
 
-    const repoPersonaDir = path.resolve(process.cwd(), 'config/persona');
+    const repoPersonaDir = path.resolve(process.cwd(), 'config.example/persona');
     for (const fname of ['SOUL.md', 'IDENTITY.md', 'BEHAVIOR.md']) {
         const dest = path.join(personaDir, fname);
         if (!fs.existsSync(dest)) {

@@ -13,7 +13,7 @@ try {
         await copyFile(join(repository, file), join(temporary, file));
     }
     await cp(join(repository, 'dist'), join(temporary, 'dist'), { recursive: true });
-    await cp(join(repository, 'config'), join(temporary, 'config'), { recursive: true });
+    await cp(join(repository, 'config.example'), join(temporary, 'config'), { recursive: true });
     await mkdir(join(temporary, 'data'), { recursive: true });
 
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -33,6 +33,7 @@ try {
         import { loadConfig } from './dist/shared/config/index.js';
         import { createAppRuntime } from './dist/app/runtime.js';
         import { loadCommands } from './dist/app/commandLoader.js';
+        import { syncOwnedCommands } from './dist/features/multiBackend/api.js';
 
         const config = loadConfig({
             cwd: process.cwd(),
@@ -56,10 +57,34 @@ try {
         if (commands.size < 8) {
             throw new Error('Expected >=8 compiled commands, got ' + commands.size);
         }
+        let nextCmdId = 1;
+        const syncReport = await syncOwnedCommands({
+            rest: {
+                get: async () => [],
+                post: async () => ({ id: String(nextCmdId++) }),
+                patch: async () => ({}),
+                delete: async () => ({}),
+            },
+            clientId: 'prod-check-client',
+            target: { type: 'global' },
+            ownerInstanceId: 'prod-check-owner',
+            commands: [...commands.values()].slice(0, 2).map(c => ({
+                baseName: c.baseName,
+                name: c.name,
+                body: c.data.toJSON(),
+            })),
+            ownershipStore: runtime.commandOwnership,
+            conflictPolicy: 'skip',
+            delayMs: 25,
+            logger,
+        });
+        if (syncReport.created.length !== 2) {
+            throw new Error('Expected 2 paced commands created without event-loop drain, got ' + syncReport.created.length);
+        }
         logOperationError(new UserActionError('prod-check-user-error'), logger);
         logOperationError(new ConfigurationError('prod-check-config-error'), logger);
         await runtime.stop();
-        console.log('PROD_PROBE_OK', JSON.stringify({ migrations: versions, commands: commands.size }));
+        console.log('PROD_PROBE_OK', JSON.stringify({ migrations: versions, commands: commands.size, synced: syncReport.created.length }));
     `;
 
     const output = execFileSync(process.execPath, ['--input-type=module', '-e', probeCode], {
