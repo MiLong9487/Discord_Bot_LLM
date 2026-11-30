@@ -20,6 +20,16 @@ import {
 } from './coalescer.js';
 import { ResponseDecisionEngine, type IncomingChatEvent } from './decisionEngine.js';
 import {
+    fetchSafeDiscordImages,
+    type ImageAttachmentRef,
+    type LoadedImageInput,
+} from './imageLoader.js';
+import {
+    fetchSafeDiscordMedia,
+    type LoadedMediaInput,
+    type MediaAttachmentRef,
+} from './mediaLoader.js';
+import {
     extractHttpUrls,
     fetchSafeLinkedPages,
     type FetchLike,
@@ -44,6 +54,8 @@ export interface IncomingMessageContext extends IncomingChatEvent {
     channelName?: string;
     replyToMessageId?: string;
     replyToSummary?: string;
+    imageAttachments?: ImageAttachmentRef[];
+    mediaAttachments?: MediaAttachmentRef[];
     adapter: OutboundReplyAdapter;
 }
 
@@ -285,6 +297,8 @@ export class ConversationService {
             atMs: ctx.nowMs,
             anchorSeq: seqState.anchorSeq,
             replyToSummary: ctx.replyToSummary,
+            imageAttachments: ctx.imageAttachments,
+            mediaAttachments: ctx.mediaAttachments,
             intent,
         };
 
@@ -355,6 +369,9 @@ export class ConversationService {
                 const systemPrompt = this.deps.persona.buildSystemPrompt({
                     webSearch: this.deps.config.tools.webSearch,
                     readLinks: this.deps.config.tools.readLinks,
+                    readImages: this.deps.config.tools.readImages,
+                    readAudio: this.deps.config.tools.readAudio,
+                    readVideo: this.deps.config.tools.readVideo,
                 });
 
                 let linkedPages: LinkedPageSummary[] = [];
@@ -369,6 +386,42 @@ export class ConversationService {
                             fetchImpl: this.deps.fetchImpl,
                             lookup: this.deps.urlLookup,
                             logger: this.deps.logger.child({ mod: 'linkReader' }),
+                            signal,
+                        });
+                    }
+                }
+
+                let loadedImages: LoadedImageInput[] = [];
+                if (this.deps.config.tools.readImages) {
+                    const imageRefs = batch.messages.flatMap(m => m.imageAttachments ?? []);
+                    if (imageRefs.length > 0) {
+                        loadedImages = await fetchSafeDiscordImages(imageRefs, {
+                            maxImages: this.deps.config.tools.maxImagesPerTurn,
+                            maxBytes: this.deps.config.tools.imageMaxBytes,
+                            timeoutMs: this.deps.config.tools.imageTimeoutMs,
+                            fetchImpl: this.deps.fetchImpl,
+                            lookup: this.deps.urlLookup,
+                            logger: this.deps.logger.child({ mod: 'imageLoader' }),
+                            signal,
+                        });
+                    }
+                }
+
+                let loadedMedia: LoadedMediaInput[] = [];
+                if (this.deps.config.tools.readAudio || this.deps.config.tools.readVideo) {
+                    const mediaRefs = batch.messages.flatMap(m => m.mediaAttachments ?? []);
+                    if (mediaRefs.length > 0) {
+                        loadedMedia = await fetchSafeDiscordMedia(mediaRefs, {
+                            allowAudio: this.deps.config.tools.readAudio,
+                            allowVideo: this.deps.config.tools.readVideo,
+                            maxAudio: this.deps.config.tools.maxAudioPerTurn,
+                            audioMaxBytes: this.deps.config.tools.audioMaxBytes,
+                            maxVideo: this.deps.config.tools.maxVideoPerTurn,
+                            videoMaxBytes: this.deps.config.tools.videoMaxBytes,
+                            timeoutMs: this.deps.config.tools.mediaTimeoutMs,
+                            fetchImpl: this.deps.fetchImpl,
+                            lookup: this.deps.urlLookup,
+                            logger: this.deps.logger.child({ mod: 'mediaLoader' }),
                             signal,
                         });
                     }
@@ -419,6 +472,8 @@ export class ConversationService {
                         providerSessionId: session.providerSessionId ?? undefined,
                         systemPrompt,
                         userPrompt: buildUserPrompt(),
+                        images: loadedImages.length > 0 ? loadedImages : undefined,
+                        media: loadedMedia.length > 0 ? loadedMedia : undefined,
                         model: session.model ?? this.deps.providerManager.getDefaultModelFor(session.activeProvider),
                         effort: session.effort ?? this.deps.providerManager.getDefaultEffortFor(session.activeProvider),
                         purpose: 'chat',
@@ -606,6 +661,9 @@ export class ConversationService {
                     systemPrompt: this.deps.persona.buildSystemPrompt({
                         webSearch: this.deps.config.tools.webSearch,
                         readLinks: this.deps.config.tools.readLinks,
+                        readImages: this.deps.config.tools.readImages,
+                        readAudio: this.deps.config.tools.readAudio,
+                        readVideo: this.deps.config.tools.readVideo,
                     }),
                     userPrompt,
                     model: session.model ?? this.deps.providerManager.getDefaultModelFor(session.activeProvider),

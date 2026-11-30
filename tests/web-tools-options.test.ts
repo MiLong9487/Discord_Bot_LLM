@@ -1,12 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import { executeStatusAction } from '../src/commands/status/index.js';
 import {
+    detectImageMimeFromMagic,
+    detectMediaFromMagic,
     extractHttpUrls,
+    fetchSafeDiscordImages,
+    fetchSafeDiscordMedia,
     fetchSafeLinkedPages,
     stripHtmlToReadableText,
     type FetchLike,
 } from '../src/features/chat/api.js';
 import {
+    buildAcpPromptBlocks,
+    buildAgySettingsForTurn,
+    buildClaudeStreamJsonUserMessage,
     buildClaudeToolArgs,
     buildCodexWebSearchArgs,
     MockProvider,
@@ -258,6 +265,306 @@ describe('Configurable Web Search & Link Reading Options', () => {
         const status2 = executeStatusAction(h2.runtime, scope);
         expect(status2).toContain('上網搜尋 ⛔ 關閉');
         expect(status2).toContain('讀取連結 ✅ 開啟');
+        expect(status2).toContain('圖片 ✅ 開啟');
+        expect(status2).toContain('音訊 ⛔ 關閉');
+        expect(status2).toContain('影片 ⛔ 關閉');
         await h2.cleanup();
+    });
+
+    it('Validates image magic bytes, restricts image downloads to Discord CDN, and forwards images to providers only when readImages=true', async () => {
+        // Minimal valid PNG header + chunk bytes (>=12 bytes)
+        const fakePng = new Uint8Array([
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        ]);
+        const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        const fakeHtml = new TextEncoder().encode('<html><body>not an image</body></html>');
+
+        expect(detectImageMimeFromMagic(fakePng)).toBe('image/png');
+        expect(detectImageMimeFromMagic(fakeJpeg)).toBe('image/jpeg');
+        expect(detectImageMimeFromMagic(fakeHtml)).toBeNull();
+
+        const publicLookup: HostnameLookupFn = async () => [{ address: '162.159.135.232', family: 4 }];
+        const fetchMock = vi.fn<FetchLike>(async url => {
+            const u = String(url);
+            if (u.includes('disguised.png')) {
+                return new Response(fakeHtml, {
+                    status: 200,
+                    headers: { 'content-type': 'image/png' },
+                });
+            }
+            return new Response(fakePng, {
+                status: 200,
+                headers: { 'content-type': 'image/png' },
+            });
+        });
+
+        const loaded = await fetchSafeDiscordImages(
+            [
+                { url: 'https://evil.example/img.png', name: 'evil.png', contentType: 'image/png' },
+                { url: 'http://127.0.0.1/img.png', name: 'local.png', contentType: 'image/png' },
+                { url: 'https://cdn.discordapp.com/attachments/1/2/disguised.png', name: 'disguised.png', contentType: 'image/png' },
+                { url: 'https://cdn.discordapp.com/attachments/1/2/real.png', name: 'real.png', contentType: 'image/png', size: fakePng.byteLength },
+            ],
+            {
+                maxImages: 3,
+                maxBytes: 1024 * 1024,
+                timeoutMs: 3000,
+                fetchImpl: fetchMock,
+                lookup: publicLookup,
+            },
+        );
+
+        // Only the 2 Discord CDN URLs should be fetched (evil.example & 127.0.0.1 blocked pre-fetch),
+        // and disguised HTML should be rejected by magic bytes!
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(loaded).toHaveLength(1);
+        expect(loaded[0]!.mimeType).toBe('image/png');
+        expect(loaded[0]!.base64Data).toBe(Buffer.from(fakePng).toString('base64'));
+
+        // Provider multimodal payload builders
+        const acpBlocks = buildAcpPromptBlocks('看看這張圖', loaded);
+        expect(acpBlocks).toEqual([
+            { type: 'text', text: '看看這張圖' },
+            { type: 'image', mimeType: 'image/png', data: loaded[0]!.base64Data },
+        ]);
+
+        const claudeNdjson = buildClaudeStreamJsonUserMessage('看看這張圖', loaded);
+        const claudeParsed = JSON.parse(claudeNdjson.trim()) as {
+            type: string;
+            message: { role: string; content: Array<Record<string, unknown>> };
+        };
+        expect(claudeParsed.type).toBe('user');
+        expect(claudeParsed.message.content).toHaveLength(2);
+        expect(claudeParsed.message.content[1]).toEqual({
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: loaded[0]!.base64Data },
+        });
+
+        // ConversationService integration: readImages=true vs readImages=false
+        fetchMock.mockClear();
+        const mockOn = new MockProvider({ id: 'antigravity', responder: () => '這張截圖很清楚！' });
+        const hOn = createTestHarness({
+            providers: [mockOn],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            toolsOverrides: { readImages: true },
+            fetchImpl: fetchMock,
+            urlLookup: publicLookup,
+        });
+        const scope = makeChannelScope('guild-img', 'chan-img');
+        const outOn = createMemoryAdapter();
+
+        await hOn.runtime.conversation.handleIncomingMessage({
+            messageId: 'img-msg-1',
+            scope,
+            authorId: 'u1',
+            authorName: 'Alice',
+            authorIsBot: false,
+            content: '<@bot> 幫我看圖\n[附件: real.png]',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            imageAttachments: [
+                { url: 'https://cdn.discordapp.com/attachments/1/2/real.png', name: 'real.png', contentType: 'image/png' },
+            ],
+            nowMs: 1_700_000_020_000,
+            adapter: outOn.adapter,
+        });
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(mockOn.calls[0]!.request.images).toHaveLength(1);
+        expect(mockOn.calls[0]!.request.images![0]!.mimeType).toBe('image/png');
+        await hOn.cleanup();
+
+        fetchMock.mockClear();
+        const mockOff = new MockProvider({ id: 'antigravity', responder: () => '目前沒開看圖喔' });
+        const hOff = createTestHarness({
+            providers: [mockOff],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            toolsOverrides: { readImages: false },
+            fetchImpl: fetchMock,
+            urlLookup: publicLookup,
+        });
+        const outOff = createMemoryAdapter();
+
+        await hOff.runtime.conversation.handleIncomingMessage({
+            messageId: 'img-msg-2',
+            scope,
+            authorId: 'u1',
+            authorName: 'Alice',
+            authorIsBot: false,
+            content: '<@bot> 幫我看圖\n[附件: real.png]',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            imageAttachments: [
+                { url: 'https://cdn.discordapp.com/attachments/1/2/real.png', name: 'real.png', contentType: 'image/png' },
+            ],
+            nowMs: 1_700_000_030_000,
+            adapter: outOff.adapter,
+        });
+
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(mockOff.calls[0]!.request.images).toBeUndefined();
+        expect(executeStatusAction(hOff.runtime, scope)).toContain('圖片 ⛔ 關閉');
+        await hOff.cleanup();
+    });
+
+    it('Defaults readAudio/readVideo to false, validates audio/video magic bytes & Discord CDN, and isolates Antigravity settings cleanly', async () => {
+        const defaults = loadConfig({ loadDotenv: false, configPath: '', env: {} });
+        expect(defaults.tools.readAudio).toBe(false);
+        expect(defaults.tools.readVideo).toBe(false);
+
+        const toggled = loadConfig({
+            loadDotenv: false,
+            configPath: '',
+            env: { CHAT_READ_AUDIO: 'true', CHAT_READ_VIDEO: 'false' },
+        });
+        expect(toggled.tools.readAudio).toBe(true);
+        expect(toggled.tools.readVideo).toBe(false);
+
+        // Antigravity settings guard: normal turns ALWAYS deny read_file(*);
+        // isolated media turns still deny all command/write/url/mcp and keep strict + allowNonWorkspaceAccess:false.
+        const normalSettings = JSON.parse(buildAgySettingsForTurn(false)) as {
+            toolPermission: string;
+            allowNonWorkspaceAccess: boolean;
+            permissions: { allow: string[]; deny: string[] };
+        };
+        expect(normalSettings.toolPermission).toBe('strict');
+        expect(normalSettings.allowNonWorkspaceAccess).toBe(false);
+        expect(normalSettings.permissions.allow).toEqual([]);
+        expect(normalSettings.permissions.deny).toContain('read_file(*)');
+        expect(normalSettings.permissions.deny).toContain('command(*)');
+        expect(normalSettings.permissions.deny).toContain('read_url(*)');
+
+        const mediaSettings = JSON.parse(buildAgySettingsForTurn(true)) as typeof normalSettings;
+        expect(mediaSettings.toolPermission).toBe('strict');
+        expect(mediaSettings.allowNonWorkspaceAccess).toBe(false);
+        expect(mediaSettings.permissions.allow).toEqual([]);
+        expect(mediaSettings.permissions.deny).not.toContain('read_file(*)');
+        expect(mediaSettings.permissions.deny).toContain('command(*)');
+        expect(mediaSettings.permissions.deny).toContain('write_file(*)');
+        expect(mediaSettings.permissions.deny).toContain('read_url(*)');
+        expect(mediaSettings.permissions.deny).toContain('mcp(*)');
+
+        // Magic byte verification
+        const fakeOgg = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0, 2, 0, 0, 0, 0, 0, 0]);
+        const fakeWav = new Uint8Array([0x52, 0x49, 0x46, 0x46, 36, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]);
+        const fakeMp4 = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+        const fakeHtml = new TextEncoder().encode('<html>not media</html>');
+
+        expect(detectMediaFromMagic(fakeOgg, 'audio')).toEqual({ kind: 'audio', mimeType: 'audio/ogg' });
+        expect(detectMediaFromMagic(fakeWav, 'audio')).toEqual({ kind: 'audio', mimeType: 'audio/wav' });
+        expect(detectMediaFromMagic(fakeMp4, 'video')).toEqual({ kind: 'video', mimeType: 'video/mp4' });
+        expect(detectMediaFromMagic(fakeHtml, 'audio')).toBeNull();
+
+        const publicLookup: HostnameLookupFn = async () => [{ address: '162.159.135.232', family: 4 }];
+        const fetchMock = vi.fn<FetchLike>(async url => {
+            const u = String(url);
+            if (u.includes('voice.ogg')) return new Response(fakeOgg, { status: 200 });
+            if (u.includes('clip.mp4')) return new Response(fakeMp4, { status: 200 });
+            return new Response(fakeHtml, { status: 200 });
+        });
+
+        // Audio enabled, video disabled: blocks non-Discord URLs, skips video, rejects disguised HTML, loads real OGG
+        const loaded = await fetchSafeDiscordMedia(
+            [
+                { url: 'https://evil.example/voice.ogg', name: 'voice.ogg', contentType: 'audio/ogg' },
+                { url: 'https://cdn.discordapp.com/attachments/1/2/clip.mp4', name: 'clip.mp4', contentType: 'video/mp4' },
+                { url: 'https://cdn.discordapp.com/attachments/1/2/fake.ogg', name: 'fake.ogg', contentType: 'audio/ogg' },
+                { url: 'https://cdn.discordapp.com/attachments/1/2/voice.ogg', name: 'voice.ogg', contentType: 'audio/ogg' },
+            ],
+            {
+                allowAudio: true,
+                allowVideo: false,
+                maxAudio: 2,
+                audioMaxBytes: 1024 * 1024,
+                maxVideo: 1,
+                videoMaxBytes: 1024 * 1024,
+                timeoutMs: 3000,
+                fetchImpl: fetchMock,
+                lookup: publicLookup,
+            },
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(2); // fake.ogg + voice.ogg only (evil.example & disabled clip.mp4 skipped!)
+        expect(loaded).toHaveLength(1);
+        expect(loaded[0]!.kind).toBe('audio');
+        expect(loaded[0]!.mimeType).toBe('audio/ogg');
+
+        // ConversationService: default (both false) NEVER fetches audio/video
+        fetchMock.mockClear();
+        const mockOff = new MockProvider({ id: 'antigravity', responder: () => '沒開影音喔' });
+        const hOff = createTestHarness({
+            providers: [mockOff],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            toolsOverrides: { readAudio: false, readVideo: false },
+            fetchImpl: fetchMock,
+            urlLookup: publicLookup,
+        });
+        const scope = makeChannelScope('guild-media', 'chan-media');
+        const outOff = createMemoryAdapter();
+        await hOff.runtime.conversation.handleIncomingMessage({
+            messageId: 'media-msg-1',
+            scope,
+            authorId: 'u1',
+            authorName: 'Alice',
+            authorIsBot: false,
+            content: '<@bot> 聽一下語音\n[附件: voice.ogg]',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            mediaAttachments: [
+                { url: 'https://cdn.discordapp.com/attachments/1/2/voice.ogg', name: 'voice.ogg', contentType: 'audio/ogg' },
+            ],
+            nowMs: 1_700_000_040_000,
+            adapter: outOff.adapter,
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(mockOff.calls[0]!.request.media).toBeUndefined();
+        expect(mockOff.calls[0]!.request.systemPrompt).toContain('檢視影音附件（已關閉）');
+        await hOff.cleanup();
+
+        // ConversationService: readAudio=true, readVideo=false loads audio ONLY and passes it to provider
+        fetchMock.mockClear();
+        const mockAudio = new MockProvider({ id: 'antigravity', responder: () => '聽到了！' });
+        const hAudio = createTestHarness({
+            providers: [mockAudio],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            toolsOverrides: { readAudio: true, readVideo: false },
+            fetchImpl: fetchMock,
+            urlLookup: publicLookup,
+        });
+        const outAudio = createMemoryAdapter();
+        await hAudio.runtime.conversation.handleIncomingMessage({
+            messageId: 'media-msg-2',
+            scope,
+            authorId: 'u1',
+            authorName: 'Alice',
+            authorIsBot: false,
+            content: '<@bot> 聽一下\n[附件: voice.ogg, clip.mp4]',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            mediaAttachments: [
+                { url: 'https://cdn.discordapp.com/attachments/1/2/voice.ogg', name: 'voice.ogg', contentType: 'audio/ogg' },
+                { url: 'https://cdn.discordapp.com/attachments/1/2/clip.mp4', name: 'clip.mp4', contentType: 'video/mp4' },
+            ],
+            nowMs: 1_700_000_050_000,
+            adapter: outAudio.adapter,
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(mockAudio.calls[0]!.request.media).toHaveLength(1);
+        expect(mockAudio.calls[0]!.request.media![0]!.mimeType).toBe('audio/ogg');
+        expect(mockAudio.calls[0]!.request.systemPrompt).toContain('檢視影音附件（已開啟：音訊）');
+        expect(executeStatusAction(hAudio.runtime, scope)).toContain('音訊 ✅ 開啟 | 影片 ⛔ 關閉');
+        await hAudio.cleanup();
     });
 });

@@ -40,6 +40,27 @@ export {
     type TriggerAnalysisResult,
 } from './messageFilter.js';
 export {
+    detectImageMimeFromMagic,
+    fetchSafeDiscordImages,
+    isSupportedImageAttachment,
+    type FetchSafeDiscordImagesOptions,
+    type ImageAttachmentRef,
+    type LoadedImageInput,
+    type SupportedImageMimeType,
+} from './imageLoader.js';
+export {
+    classifyMediaAttachmentRef,
+    detectMediaFromMagic,
+    fetchSafeDiscordMedia,
+    isSupportedMediaAttachment,
+    type FetchSafeDiscordMediaOptions,
+    type LoadedMediaInput,
+    type MediaAttachmentRef,
+    type MediaKind,
+    type SupportedAudioMimeType,
+    type SupportedVideoMimeType,
+} from './mediaLoader.js';
+export {
     extractHttpUrls,
     fetchSafeLinkedPages,
     stripHtmlToReadableText,

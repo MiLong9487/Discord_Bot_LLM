@@ -4,7 +4,7 @@
 
 ## 核心特色
 
-- **統一多 Agent Provider 抽象**：支援 **Google Antigravity (`agy`)**、**Anthropic Claude Code (`claude`)**、**OpenAI Codex (`codex`)**，內建健康檢查、額度耗盡熔斷、自動 Fallback 與跨 Provider Handoff；一般聊天強制禁用 Shell、檔案與未授權 MCP 高權限工具，並提供獨立可選的即時上網搜尋（`CHAT_WEB_SEARCH` / `tools.webSearch`）與具 SSRF 防護的唯讀連結摘要（`CHAT_READ_LINKS` / `tools.readLinks`，預設皆關閉）。
+- **統一多 Agent Provider 抽象**：支援 **Google Antigravity (`agy`)**、**Anthropic Claude Code (`claude`)**、**OpenAI Codex (`codex`)**，內建健康檢查、額度耗盡熔斷、自動 Fallback 與跨 Provider Handoff；一般聊天強制禁用 Shell、檔案與未授權 MCP 高權限工具，並提供獨立可選的即時上網搜尋（`CHAT_WEB_SEARCH`）、具 SSRF 防護的唯讀連結摘要（`CHAT_READ_LINKS`）、Discord CDN 圖片檢視（`CHAT_READ_IMAGES`）與單回合隔離資料夾音訊／影片讀取（`CHAT_READ_AUDIO` / `CHAT_READ_VIDEO`，預設關閉，原生支援於 Antigravity）。
 - **持久獨立人格**：可自訂的 `config/persona/{SOUL,IDENTITY,BEHAVIOR}.md`（由 `config.example/persona/` 範本複製，不進 Git），支援繁體中文自然口語、群內梗、風格檢查器、`lastGood` 熱重載與 KV-Cache 友善的靜態/動態 Prompt 分離。
 - **六層獨立長期記憶**：Working / Episodic / Semantic / User Profiles / Self Memory / Conversation Archive；完整實作 `Extraction → Memory Gate → Deduplication → Contradiction Resolution → SQLite + 雙 FTS5 (trigram + unicode61) → Multi-Factor Retrieval → Context Budget + Delta Ledger` 與同步清除衍生摘要的**級聯遺忘**。
 - **非同步背景整理（Dreaming）**：依訊息累積、閒置或排程非同步執行，支援獨立低成本 Provider/Model 路由與規則備援，所有寫入皆經 Zod 與程式端驗證。

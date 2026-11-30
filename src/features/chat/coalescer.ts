@@ -1,5 +1,7 @@
 import type { ConversationScope } from '../../shared/security/scope.js';
 import type { ReplyIntent } from './decisionEngine.js';
+import type { ImageAttachmentRef } from './imageLoader.js';
+import type { MediaAttachmentRef } from './mediaLoader.js';
 
 export interface QueuedMessage {
   messageId: string;
@@ -9,6 +11,8 @@ export interface QueuedMessage {
   atMs: number;
   anchorSeq: number;
   replyToSummary?: string;
+  imageAttachments?: ImageAttachmentRef[];
+  mediaAttachments?: MediaAttachmentRef[];
   intent: ReplyIntent;
 }
 

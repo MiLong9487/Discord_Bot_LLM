@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { AppConfig } from '../../shared/config/schema.js';
 import type { AppLogger as Logger } from '../../shared/logging/index.js';
 import { buildSanitizedAgentEnv, ensureIsolatedSandboxCwd } from '../../shared/security/index.js';
@@ -12,6 +15,7 @@ import {
   type ModelInfo,
   type ProviderAvailability,
   type ProviderCapabilities,
+  type ProviderImageInput,
   type ProviderSessionHandle,
   type ResumeSessionInput,
   type SendMessageRequest,
@@ -19,6 +23,42 @@ import {
   type StreamCallbacks,
   type UsageStats,
 } from './types.js';
+
+const MIME_TO_EXT: Record<ProviderImageInput['mimeType'], string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+function materializeTempImages(images?: readonly ProviderImageInput[]): {
+  paths: string[];
+  cleanup: () => void;
+} {
+  if (!images || images.length === 0) {
+    return { paths: [], cleanup: () => {} };
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-codex-img-'));
+  fs.chmodSync(dir, 0o700);
+  const paths: string[] = [];
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i]!;
+    const ext = MIME_TO_EXT[img.mimeType] ?? 'png';
+    const filePath = path.join(dir, `image-${i + 1}.${ext}`);
+    fs.writeFileSync(filePath, Buffer.from(img.base64Data, 'base64'), { mode: 0o600 });
+    paths.push(filePath);
+  }
+  return {
+    paths,
+    cleanup: () => {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+    },
+  };
+}
 
 /**
  * Builds Codex CLI web_search configuration override flags.
@@ -213,6 +253,8 @@ export class CodexProvider implements AgentProvider {
     }, timeoutMs);
     timer.unref();
 
+    const tempImages = materializeTempImages(request.images);
+
     try {
       client.start();
       await client.request(
@@ -262,6 +304,10 @@ export class CodexProvider implements AgentProvider {
       }
 
       const promptText = buildCombinedPrompt(request.systemPrompt, request.userPrompt, resumed);
+      const turnInput: Array<Record<string, unknown>> = [
+        { type: 'text', text: promptText, text_elements: [] },
+        ...tempImages.paths.map((imgPath) => ({ type: 'localImage', path: imgPath })),
+      ];
       const turnStarted = (await client.request(
         'turn/start',
         {
@@ -271,7 +317,7 @@ export class CodexProvider implements AgentProvider {
           sandboxPolicy: { type: 'readOnly' },
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
-          input: [{ type: 'text', text: promptText, text_elements: [] }],
+          input: turnInput,
         },
         30_000,
       )) as { turn?: { id?: string }; turnId?: string };
@@ -294,6 +340,7 @@ export class CodexProvider implements AgentProvider {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       await client.close();
+      tempImages.cleanup();
     }
   }
 
@@ -317,6 +364,7 @@ export class CodexProvider implements AgentProvider {
       : ['exec'];
 
     const allowWebSearch = request.allowWebSearch === true && request.purpose === 'chat';
+    const tempImages = materializeTempImages(request.images);
 
     args.push(
       '--json',
@@ -329,6 +377,9 @@ export class CodexProvider implements AgentProvider {
       'features.hooks=false',
       ...buildCodexWebSearchArgs(allowWebSearch),
     );
+    for (const imgPath of tempImages.paths) {
+      args.push('--image', imgPath);
+    }
     if (model) args.push('--model', model);
     if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
     args.push(promptText);
@@ -338,41 +389,46 @@ export class CodexProvider implements AgentProvider {
     let text = '';
     let usage: UsageStats | undefined;
 
-    const res = await runStreamingProcess({
-      provider: this.id,
-      binary: this.config.providers.codex.binary,
-      args,
-      cwd: this.sandboxCwd,
-      env,
-      timeoutMs,
-      signal,
-      onStdoutLine: (line) => {
-        let ev: Record<string, unknown>;
-        try {
-          ev = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        if (typeof ev.thread_id === 'string') threadId = ev.thread_id;
-        if (ev.type === 'item.completed' && ev.item && typeof ev.item === 'object') {
-          const item = ev.item as Record<string, unknown>;
-          if (item.type === 'agent_message' && typeof item.text === 'string') {
-            text += item.text;
-            callbacks?.onTextDelta?.(item.text);
+    let res;
+    try {
+      res = await runStreamingProcess({
+        provider: this.id,
+        binary: this.config.providers.codex.binary,
+        args,
+        cwd: this.sandboxCwd,
+        env,
+        timeoutMs,
+        signal,
+        onStdoutLine: (line) => {
+          let ev: Record<string, unknown>;
+          try {
+            ev = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return;
           }
-        } else if (ev.type === 'turn.completed' && ev.usage && typeof ev.usage === 'object') {
-          const u = ev.usage as Record<string, unknown>;
-          const inp = Number(u.input_tokens ?? 0);
-          const out = Number(u.output_tokens ?? 0);
-          usage = {
-            inputTokens: inp,
-            outputTokens: out,
-            cachedTokens: Number(u.cached_input_tokens ?? 0),
-            totalTokens: inp + out,
-          };
-        }
-      },
-    });
+          if (typeof ev.thread_id === 'string') threadId = ev.thread_id;
+          if (ev.type === 'item.completed' && ev.item && typeof ev.item === 'object') {
+            const item = ev.item as Record<string, unknown>;
+            if (item.type === 'agent_message' && typeof item.text === 'string') {
+              text += item.text;
+              callbacks?.onTextDelta?.(item.text);
+            }
+          } else if (ev.type === 'turn.completed' && ev.usage && typeof ev.usage === 'object') {
+            const u = ev.usage as Record<string, unknown>;
+            const inp = Number(u.input_tokens ?? 0);
+            const out = Number(u.output_tokens ?? 0);
+            usage = {
+              inputTokens: inp,
+              outputTokens: out,
+              cachedTokens: Number(u.cached_input_tokens ?? 0),
+              totalTokens: inp + out,
+            };
+          }
+        },
+      });
+    } finally {
+      tempImages.cleanup();
+    }
 
     if (res.exitCode !== 0) {
       throw classifyProviderError(this.id, `${res.stderr}\n${res.stdout}`, res.exitCode);

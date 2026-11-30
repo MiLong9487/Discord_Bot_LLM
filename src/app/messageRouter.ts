@@ -2,6 +2,10 @@ import { Events, type Client, type Message, type SendableChannels } from 'discor
 import {
     analyzeIncomingTriggers,
     evaluateScopePolicy,
+    isSupportedImageAttachment,
+    isSupportedMediaAttachment,
+    type ImageAttachmentRef,
+    type MediaAttachmentRef,
     type OutboundReplyAdapter,
 } from '../features/chat/api.js';
 import { resolveMessageScope } from '../shared/discord/scopeResolver.js';
@@ -49,6 +53,23 @@ export async function routeIncomingDiscordMessage(
         return false;
     }
 
+    const extractAttachmentRefs = (source: Message): MediaAttachmentRef[] =>
+        [...source.attachments.values()].map(a => ({
+            url: a.url,
+            name: a.name ?? undefined,
+            contentType: a.contentType ?? undefined,
+            size: typeof a.size === 'number' ? a.size : undefined,
+        }));
+
+    const extractImageRefs = (source: Message): ImageAttachmentRef[] =>
+        extractAttachmentRefs(source).filter(isSupportedImageAttachment);
+
+    const extractMediaRefs = (source: Message): MediaAttachmentRef[] =>
+        extractAttachmentRefs(source).filter(isSupportedMediaAttachment);
+
+    const imageAttachments: ImageAttachmentRef[] = extractImageRefs(msg);
+    const mediaAttachments: MediaAttachmentRef[] = extractMediaRefs(msg);
+
     const attachmentHints =
         msg.attachments.size > 0
             ? `\n[附件: ${[...msg.attachments.values()].map(a => a.name ?? 'file').join(', ')}]`
@@ -63,7 +84,19 @@ export async function routeIncomingDiscordMessage(
         try {
             const ref = await msg.fetchReference();
             replyAuthorId = ref.author.id;
-            replyToSummary = `${ref.member?.displayName ?? ref.author.displayName}: ${ref.content.slice(0, 80)}`;
+            const refImages = extractImageRefs(ref);
+            if (refImages.length > 0) {
+                imageAttachments.push(...refImages);
+            }
+            const refMedia = extractMediaRefs(ref);
+            if (refMedia.length > 0) {
+                mediaAttachments.push(...refMedia);
+            }
+            const refAttachHint =
+                ref.attachments.size > 0
+                    ? ` [附件: ${[...ref.attachments.values()].map(a => a.name ?? 'file').join(', ')}]`
+                    : '';
+            replyToSummary = `${ref.member?.displayName ?? ref.author.displayName}: ${ref.content.slice(0, 80)}${refAttachHint}`.trim();
         } catch {
             // Referenced message may be deleted or inaccessible; fallback cleanly
         }
@@ -104,6 +137,8 @@ export async function routeIncomingDiscordMessage(
         mentionedUserIds,
         replyToMessageId,
         replyToSummary,
+        imageAttachments: imageAttachments.length > 0 ? imageAttachments : undefined,
+        mediaAttachments: mediaAttachments.length > 0 ? mediaAttachments : undefined,
         guildName: msg.guild?.name,
         channelName,
         nowMs: msg.createdTimestamp || runtime.now(),

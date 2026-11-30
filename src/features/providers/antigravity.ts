@@ -1,4 +1,6 @@
-import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { AppConfig } from '../../shared/config/schema.js';
 import type { AppLogger as Logger } from '../../shared/logging/index.js';
 import { buildSanitizedAgentEnv, ensureIsolatedSandboxCwd } from '../../shared/security/index.js';
@@ -12,6 +14,8 @@ import {
   type ModelInfo,
   type ProviderAvailability,
   type ProviderCapabilities,
+  type ProviderImageInput,
+  type ProviderMediaInput,
   type ProviderSessionHandle,
   type ReasoningEffort,
   type ResumeSessionInput,
@@ -21,25 +25,108 @@ import {
   type UsageStats,
 } from './types.js';
 
-const AGY_CHAT_DENY_SETTINGS = JSON.stringify({
-  toolPermission: 'strict',
-  allowNonWorkspaceAccess: false,
-  enableTerminalSandbox: true,
-  disableSlashCommands: true,
-  permissions: {
-    allow: [],
-    deny: [
-      'command(*)',
-      'unsandboxed(*)',
-      'write_file(*)',
-      'read_file(*)',
-      'read_url(*)',
-      'execute_url(*)',
-      'download_url(*)',
-      'mcp(*)',
-    ],
-  },
-});
+const MEDIA_MIME_TO_EXT: Record<string, string> = {
+  'audio/ogg': 'ogg',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'audio/mp4': 'm4a',
+  'audio/flac': 'flac',
+  'audio/webm': 'webm',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+};
+
+const BASE_DENY_RULES = [
+  'command(*)',
+  'unsandboxed(*)',
+  'write_file(*)',
+  'read_url(*)',
+  'execute_url(*)',
+  'download_url(*)',
+  'mcp(*)',
+] as const;
+
+/**
+ * Builds Antigravity CLI `--settings` JSON for a chat turn.
+ * - Normal & image-only turns (`hasIsolatedMedia=false`): denies `read_file(*)` too (zero filesystem access).
+ * - Audio/video turns (`hasIsolatedMedia=true`): launches ACP with `cwd` set to an empty per-turn `0o700`
+ *   folder containing ONLY verified Discord media files, keeping `allowNonWorkspaceAccess: false`,
+ *   `toolPermission: 'strict'`, and all host/write/network/MCP deny rules active so out-of-folder reads
+ *   are intercepted and rejected by the ACP permission callback.
+ */
+export function buildAgySettingsForTurn(hasIsolatedMedia: boolean): string {
+  return JSON.stringify({
+    toolPermission: 'strict',
+    allowNonWorkspaceAccess: false,
+    enableTerminalSandbox: true,
+    disableSlashCommands: true,
+    permissions: {
+      allow: [],
+      deny: hasIsolatedMedia
+        ? [...BASE_DENY_RULES]
+        : [...BASE_DENY_RULES.slice(0, 3), 'read_file(*)', ...BASE_DENY_RULES.slice(3)],
+    },
+  });
+}
+
+function materializeIsolatedMediaDir(media?: readonly ProviderMediaInput[]): {
+  dir: string | null;
+  files: Array<{ kind: 'audio' | 'video'; filePath: string; originalName?: string }>;
+  cleanup: () => void;
+} {
+  if (!media || media.length === 0) {
+    return { dir: null, files: [], cleanup: () => {} };
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-agy-media-'));
+  fs.chmodSync(dir, 0o700);
+  const files: Array<{ kind: 'audio' | 'video'; filePath: string; originalName?: string }> = [];
+  for (let i = 0; i < media.length; i++) {
+    const item = media[i]!;
+    const ext = MEDIA_MIME_TO_EXT[item.mimeType] ?? (item.kind === 'audio' ? 'ogg' : 'mp4');
+    const filePath = path.join(dir, `${item.kind}-${i + 1}.${ext}`);
+    fs.writeFileSync(filePath, item.data, { mode: 0o600 });
+    files.push({ kind: item.kind, filePath, originalName: item.name });
+  }
+  return {
+    dir,
+    files,
+    cleanup: () => {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup error
+      }
+    },
+  };
+}
+
+export type AcpPromptBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mimeType: ProviderImageInput['mimeType']; data: string };
+
+/**
+ * Builds ACP `session/prompt` content blocks with inline base64 images so vision works
+ * while keeping `read_file(*)` and all filesystem/host tools strictly denied.
+ */
+export function buildAcpPromptBlocks(
+  promptText: string,
+  images?: readonly ProviderImageInput[],
+): AcpPromptBlock[] {
+  const blocks: AcpPromptBlock[] = [{ type: 'text', text: promptText }];
+  if (images && images.length > 0) {
+    for (const img of images) {
+      blocks.push({
+        type: 'image',
+        mimeType: img.mimeType,
+        data: img.base64Data,
+      });
+    }
+  }
+  return blocks;
+}
+
+const AGY_CHAT_DENY_SETTINGS = buildAgySettingsForTurn(false);
 
 const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*(.+)$/i;
 
@@ -163,7 +250,9 @@ export class AntigravityProvider implements AgentProvider {
     callbacks?: StreamCallbacks,
     signal?: AbortSignal,
   ): Promise<SendMessageResult> {
-    if (this.config.providers.antigravity.mode === 'acp') {
+    const hasImages = Boolean(request.images && request.images.length > 0);
+    const hasMedia = Boolean(request.media && request.media.length > 0);
+    if (this.config.providers.antigravity.mode === 'acp' || hasImages || hasMedia) {
       return this.sendViaAcp(request, callbacks, signal);
     }
     return this.sendViaHeadless(request, callbacks, signal);
@@ -298,8 +387,10 @@ export class AntigravityProvider implements AgentProvider {
   }
 
   /**
-   * Optional ACP stdio mode (`agy acp --stdio --process-per-session --sandbox`).
-   * Strictly rejects every `session/request_permission` callback in chat mode.
+   * ACP stdio mode (`agy acp --stdio --process-per-session --sandbox`).
+   * Used when `mode === 'acp'` OR whenever a turn carries inline image attachments
+   * (ACP supports native base64 image blocks while keeping `read_file(*)` strictly denied
+   * and sharing the exact same conversation store/ID with headless mode).
    */
   private async sendViaAcp(
     request: SendMessageRequest,
@@ -308,8 +399,11 @@ export class AntigravityProvider implements AgentProvider {
   ): Promise<SendMessageResult> {
     const startMs = Date.now();
     const timeoutMs = request.timeoutMs ?? this.config.providers.timeoutMs;
-    const scopeHash = crypto.createHash('sha256').update(request.scopeKey).digest('hex').slice(0, 10);
-    const appDataDir = `${this.config.providers.antigravity.appDataDirPrefix}-${scopeHash}`;
+    const model = request.model || this.config.providers.antigravity.defaultModel;
+    const isolatedMedia = materializeIsolatedMediaDir(request.media);
+    const hasIsolatedMedia = isolatedMedia.files.length > 0 && isolatedMedia.dir !== null;
+    const turnCwd = isolatedMedia.dir ?? this.sandboxCwd;
+    const settingsJson = buildAgySettingsForTurn(hasIsolatedMedia);
     const env = buildSanitizedAgentEnv({
       provider: 'antigravity',
       stripGoogleApiKeys: this.config.providers.antigravity.stripApiKeys,
@@ -321,8 +415,8 @@ export class AntigravityProvider implements AgentProvider {
     const client = new StdioJsonRpcClient(
       this.id,
       this.config.providers.antigravity.binary,
-      ['--settings', AGY_CHAT_DENY_SETTINGS, 'acp', '--stdio', '--process-per-session', '--sandbox', '--app-data-dir', appDataDir],
-      this.sandboxCwd,
+      ['--settings', settingsJson, 'acp', '--stdio', '--process-per-session', '--sandbox'],
+      turnCwd,
       env,
       (method, params) => {
         if (method !== 'session/update') return;
@@ -336,9 +430,18 @@ export class AntigravityProvider implements AgentProvider {
           }
         }
       },
-      async (method) => {
+      async (method, params) => {
         // Hard fail-closed: chat mode NEVER approves tool execution via ACP
         if (method === 'session/request_permission') {
+          const options = Array.isArray(params.options)
+            ? (params.options as Array<{ optionId?: string; kind?: string }>)
+            : [];
+          const rejectOpt = options.find(
+            (o) => typeof o.optionId === 'string' && (o.kind === 'reject_once' || o.kind === 'reject_always'),
+          );
+          if (rejectOpt?.optionId) {
+            return { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } };
+          }
           return { outcome: { outcome: 'cancelled' } };
         }
         throw new Error(`Unsupported ACP server request in chat mode: ${method}`);
@@ -357,25 +460,30 @@ export class AntigravityProvider implements AgentProvider {
       client.start();
       await client.request('initialize', {
         protocolVersion: 1,
-        clientInfo: { name: 'discord-bot-llm', version: '0.1.0' },
+        clientInfo: { name: 'discord-bot-llm', version: '0.2.0' },
         clientCapabilities: {},
       }, 30_000);
 
       let resumed = false;
       if (activeSessionId) {
         try {
-          await client.request('session/resume', { sessionId: activeSessionId, cwd: this.sandboxCwd }, 30_000);
+          await client.request(
+            'session/resume',
+            { sessionId: activeSessionId, cwd: turnCwd, mcpServers: [] },
+            30_000,
+          );
           resumed = true;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '';
-          if (msg.includes('session/load')) {
-            try {
-              await client.request('session/load', { sessionId: activeSessionId, cwd: this.sandboxCwd }, 30_000);
-              streamedText = '';
-              resumed = true;
-            } catch {
-              resumed = false;
-            }
+        } catch {
+          try {
+            await client.request(
+              'session/load',
+              { sessionId: activeSessionId, cwd: turnCwd, mcpServers: [] },
+              30_000,
+            );
+            streamedText = '';
+            resumed = true;
+          } catch {
+            resumed = false;
           }
         }
       }
@@ -383,30 +491,40 @@ export class AntigravityProvider implements AgentProvider {
       if (!resumed) {
         const created = (await client.request(
           'session/new',
-          { cwd: this.sandboxCwd, mcpServers: [] },
+          { cwd: turnCwd, mcpServers: [] },
           30_000,
         )) as { sessionId?: string };
         activeSessionId = created.sessionId ?? '';
       }
 
-      if (request.model && activeSessionId) {
+      if (model && activeSessionId) {
         try {
           await client.request(
-            'session/set_config_option',
-            { sessionId: activeSessionId, configId: 'model', value: request.model },
-            8000,
+            'session/set_model',
+            { sessionId: activeSessionId, modelId: model },
+            10_000,
           );
         } catch {
           // Model option unsupported or unchanged
         }
       }
 
-      const promptText = buildCombinedPrompt(request.systemPrompt, request.userPrompt, resumed);
+      const mediaHint =
+        isolatedMedia.files.length > 0
+          ? `\n\n[本回合已將群友附帶的音訊/影片放進隔離暫存資料夾，請使用 read_file 僅讀取以下檔案後以原本口吻回覆，不可提及本機路徑或嘗試讀取其他檔案：\n${isolatedMedia.files
+              .map((f, idx) => `${idx + 1}. (${f.kind}) ${f.filePath}`)
+              .join('\n')}\n]`
+          : '';
+      const promptText = buildCombinedPrompt(
+        request.systemPrompt,
+        `${request.userPrompt}${mediaHint}`,
+        resumed,
+      );
       const promptRes = (await client.request(
         'session/prompt',
         {
           sessionId: activeSessionId,
-          prompt: [{ type: 'text', text: promptText }],
+          prompt: buildAcpPromptBlocks(promptText, request.images),
         },
         timeoutMs,
       )) as { usage?: Record<string, unknown> };
@@ -423,6 +541,8 @@ export class AntigravityProvider implements AgentProvider {
         usage = {
           inputTokens: Number(u.inputTokens ?? u.input_tokens ?? 0),
           outputTokens: Number(u.outputTokens ?? u.output_tokens ?? 0),
+          cachedTokens: Number(u.cachedReadTokens ?? u.cached_read_tokens ?? 0),
+          thinkingTokens: Number(u.thoughtTokens ?? u.thinking_tokens ?? 0),
           totalTokens: Number(u.totalTokens ?? u.total_tokens ?? 0),
         };
       }
@@ -430,7 +550,7 @@ export class AntigravityProvider implements AgentProvider {
       return {
         provider: this.id,
         providerSessionId: activeSessionId,
-        model: request.model,
+        model,
         text,
         usage,
         latencyMs: Date.now() - startMs,
@@ -441,6 +561,7 @@ export class AntigravityProvider implements AgentProvider {
     } finally {
       signal?.removeEventListener('abort', onAbort);
       await client.close();
+      isolatedMedia.cleanup();
     }
   }
 

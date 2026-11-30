@@ -83,11 +83,26 @@ export interface UsageStats {
   totalTokens: number;
 }
 
+export interface ProviderImageInput {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  base64Data: string;
+  name?: string;
+}
+
+export interface ProviderMediaInput {
+  kind: 'audio' | 'video';
+  mimeType: string;
+  data: Buffer;
+  name?: string;
+}
+
 export interface SendMessageRequest {
   scopeKey: string;
   providerSessionId?: string;
   systemPrompt: string;
   userPrompt: string;
+  images?: ProviderImageInput[];
+  media?: ProviderMediaInput[];
   model?: string;
   effort?: ReasoningEffort;
   timeoutMs?: number;

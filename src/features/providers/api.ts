@@ -6,8 +6,13 @@ import { CodexProvider } from './codex.js';
 import { MockProvider } from './mock.js';
 import type { AgentProvider } from './types.js';
 
-export { AntigravityProvider } from './antigravity.js';
-export { buildClaudeToolArgs, ClaudeCodeProvider } from './claude.js';
+export {
+    AntigravityProvider,
+    buildAcpPromptBlocks,
+    buildAgySettingsForTurn,
+    type AcpPromptBlock,
+} from './antigravity.js';
+export { buildClaudeStreamJsonUserMessage, buildClaudeToolArgs, ClaudeCodeProvider } from './claude.js';
 export { buildCodexWebSearchArgs, CodexProvider } from './codex.js';
 export { MockProvider, type MockProviderOptions, type MockResponder, type RecordedProviderCall } from './mock.js';
 export { ProviderManager, type ProviderHealthState, type SendWithFallbackOptions } from './manager.js';
@@ -21,6 +26,8 @@ export {
     type ProviderCapabilities,
     type ProviderErrorCode,
     type ProviderId,
+    type ProviderImageInput,
+    type ProviderMediaInput,
     type ProviderSessionHandle,
     type ReasoningEffort,
     type ResumeSessionInput,

@@ -11,6 +11,7 @@ import {
   type ModelInfo,
   type ProviderAvailability,
   type ProviderCapabilities,
+  type ProviderImageInput,
   type ProviderSessionHandle,
   type ResumeSessionInput,
   type SendMessageRequest,
@@ -40,6 +41,34 @@ export function buildClaudeToolArgs(allowWebSearch: boolean): string[] {
     ];
   }
   return ['--tools', '', '--disallowedTools', CLAUDE_DISALLOWED_TOOLS_ALL];
+}
+
+/**
+ * Builds a single-line NDJSON user message payload for `claude -p --input-format stream-json`
+ * containing text plus inline base64 image blocks (no temp files required).
+ */
+export function buildClaudeStreamJsonUserMessage(
+  userPrompt: string,
+  images: readonly ProviderImageInput[],
+): string {
+  const content: Array<Record<string, unknown>> = [{ type: 'text', text: userPrompt }];
+  for (const img of images) {
+    content.push({
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: img.mimeType,
+        data: img.base64Data,
+      },
+    });
+  }
+  return `${JSON.stringify({
+    type: 'user',
+    message: {
+      role: 'user',
+      content,
+    },
+  })}\n`;
 }
 
 export class ClaudeCodeProvider implements AgentProvider {
@@ -130,10 +159,16 @@ export class ClaudeCodeProvider implements AgentProvider {
     const model = request.model || this.config.providers.claude.defaultModel || 'sonnet';
 
     const allowWebSearch = request.allowWebSearch === true && request.purpose === 'chat';
+    const hasImages = Boolean(request.images && request.images.length > 0);
+    const stdinData = hasImages
+      ? buildClaudeStreamJsonUserMessage(request.userPrompt, request.images!)
+      : undefined;
 
-    const args: string[] = [
-      '-p',
-      request.userPrompt,
+    const args: string[] = hasImages
+      ? ['-p', '--input-format', 'stream-json']
+      : ['-p', request.userPrompt];
+
+    args.push(
       '--output-format',
       'stream-json',
       '--verbose',
@@ -149,7 +184,7 @@ export class ClaudeCodeProvider implements AgentProvider {
       request.systemPrompt,
       '--model',
       model,
-    ];
+    );
 
     if (request.providerSessionId) {
       args.push('--resume', request.providerSessionId);
@@ -168,6 +203,7 @@ export class ClaudeCodeProvider implements AgentProvider {
       args,
       cwd: this.sandboxCwd,
       env,
+      stdinData,
       timeoutMs,
       signal,
       onStdoutLine: (line) => {
