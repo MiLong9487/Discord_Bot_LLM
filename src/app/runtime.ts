@@ -59,114 +59,132 @@ export function createAppRuntime(options: CreateAppRuntimeOptions): AppRuntime {
     const ownsDb = !options.db;
     const db = options.db ?? new BotDatabase(config.paths.sqlitePath);
 
-    db.migrate();
+    try {
+        db.migrate();
 
-    const persona = new PersonaManager(config.paths.personaDir, logger.child({ mod: 'persona' }));
-    const providerManager = new ProviderManager(config, db, logger.child({ mod: 'providers' }), now);
-    const providers = options.providers ?? createProviders(config, logger);
-    for (const provider of providers) {
-        providerManager.register(provider);
-    }
+        const persona = new PersonaManager(config.paths.personaDir, logger.child({ mod: 'persona' }));
+        const providerManager = new ProviderManager(config, db, logger.child({ mod: 'providers' }), now);
+        const providers = options.providers ?? createProviders(config, logger);
+        for (const provider of providers) {
+            providerManager.register(provider);
+        }
 
-    const archive = new ConversationArchive(db, config.memory.archiveRetentionDays);
-    const sessions = new SessionStore(db);
-    const coordinator = new SessionCoordinator(config.security.maxConcurrentTurns);
-    const profiles = new UserProfileStore(db);
-    const memoryStore = new MemoryStore(db, profiles, archive, logger.child({ mod: 'memory' }));
-    const retriever = new MemoryRetriever(db, memoryStore, profiles, {
-        topK: config.memory.recallTopK,
-        budgetChars: config.memory.contextBudgetChars,
-        minRelevanceScore: config.memory.minRelevanceScore,
-        enableDeltaLedger: config.memory.enableDeltaLedger,
-    });
-    const dreaming = new DreamingWorker(
-        config,
-        db,
-        archive,
-        memoryStore,
-        profiles,
-        providerManager,
-        logger.child({ mod: 'dreaming' }),
-        options.useLlmDreaming ?? true,
-    );
-    const commandOwnership = new CommandOwnershipStore(db);
-    const outboundMessages = new OutboundMessageStore(db, config.discord.outboundMessageRetentionDays);
-    const chatter = new GroupChatterState({
-        hotChatWindowMs: config.groupChat.hotChatWindowMs,
-        hotChatMinMessages: config.groupChat.hotChatMinMessages,
-        hotChatMinSpeakers: config.groupChat.hotChatMinSpeakers,
-        followUpWindowMs: config.groupChat.followUpWindowMs,
-        followUpMaxTurns: config.groupChat.followUpMaxTurns,
-    });
+        const archive = new ConversationArchive(db, config.memory.archiveRetentionDays);
+        const sessions = new SessionStore(db);
+        const coordinator = new SessionCoordinator(config.security.maxConcurrentTurns);
+        const profiles = new UserProfileStore(db);
+        const memoryStore = new MemoryStore(db, profiles, archive, logger.child({ mod: 'memory' }));
+        const retriever = new MemoryRetriever(
+            db,
+            memoryStore,
+            profiles,
+            {
+                topK: config.memory.recallTopK,
+                budgetChars: config.memory.contextBudgetChars,
+                minRelevanceScore: config.memory.minRelevanceScore,
+                enableDeltaLedger: config.memory.enableDeltaLedger,
+            },
+            logger.child({ mod: 'retriever' }),
+        );
+        const dreaming = new DreamingWorker(
+            config,
+            db,
+            archive,
+            memoryStore,
+            profiles,
+            providerManager,
+            logger.child({ mod: 'dreaming' }),
+            options.useLlmDreaming ?? true,
+        );
+        const commandOwnership = new CommandOwnershipStore(db);
+        const outboundMessages = new OutboundMessageStore(db, config.discord.outboundMessageRetentionDays);
+        const chatter = new GroupChatterState({
+            hotChatWindowMs: config.groupChat.hotChatWindowMs,
+            hotChatMinMessages: config.groupChat.hotChatMinMessages,
+            hotChatMinSpeakers: config.groupChat.hotChatMinSpeakers,
+            followUpWindowMs: config.groupChat.followUpWindowMs,
+            followUpMaxTurns: config.groupChat.followUpMaxTurns,
+        });
 
-    const conversation = new ConversationService({
-        config,
-        logger,
-        persona,
-        providerManager,
-        archive,
-        sessions,
-        coordinator,
-        profiles,
-        memoryStore,
-        retriever,
-        dreaming,
-        outboundMessages,
-        chatter,
-        db,
-        now,
-        rng: options.rng,
-        fetchImpl: options.fetchImpl,
-        urlLookup: options.urlLookup,
-        onProactiveAdapter: options.onProactiveAdapter,
-    });
+        const conversation = new ConversationService({
+            config,
+            logger,
+            persona,
+            providerManager,
+            archive,
+            sessions,
+            coordinator,
+            profiles,
+            memoryStore,
+            retriever,
+            dreaming,
+            outboundMessages,
+            chatter,
+            db,
+            now,
+            rng: options.rng,
+            fetchImpl: options.fetchImpl,
+            urlLookup: options.urlLookup,
+            onProactiveAdapter: options.onProactiveAdapter,
+        });
 
-    let stopped = false;
+        let stopped = false;
 
-    return {
-        config,
-        db,
-        logger,
-        persona,
-        providerManager,
-        archive,
-        sessions,
-        coordinator,
-        profiles,
-        memoryStore,
-        retriever,
-        dreaming,
-        commandOwnership,
-        outboundMessages,
-        chatter,
-        conversation,
-        startedAtMs,
-        now,
-        async start(): Promise<void> {
-            stopped = false;
-            outboundMessages.pruneExpired(new Date(now()).toISOString());
-            await providerManager.initAll();
-            dreaming.start();
-            conversation.start();
-        },
-        async stop(): Promise<void> {
-            if (stopped) return;
-            stopped = true;
-            const steps: Array<() => Promise<void> | void> = [
-                () => conversation.stop(),
-                () => dreaming.stop(),
-                () => providerManager.disposeAll(),
-                () => {
-                    if (ownsDb) db.close();
-                },
-            ];
-            for (const step of steps) {
-                try {
-                    await step();
-                } catch (error) {
-                    logger.error('Error during runtime shutdown step', error);
+        return {
+            config,
+            db,
+            logger,
+            persona,
+            providerManager,
+            archive,
+            sessions,
+            coordinator,
+            profiles,
+            memoryStore,
+            retriever,
+            dreaming,
+            commandOwnership,
+            outboundMessages,
+            chatter,
+            conversation,
+            startedAtMs,
+            now,
+            async start(): Promise<void> {
+                stopped = false;
+                outboundMessages.pruneExpired(new Date(now()).toISOString());
+                await providerManager.initAll();
+                if (stopped) return;
+                dreaming.start();
+                conversation.start();
+            },
+            async stop(): Promise<void> {
+                if (stopped) return;
+                stopped = true;
+                const steps: Array<() => Promise<void> | void> = [
+                    () => conversation.stop(),
+                    () => dreaming.stop(),
+                    () => providerManager.disposeAll(),
+                    () => {
+                        if (ownsDb) db.close();
+                    },
+                ];
+                for (const step of steps) {
+                    try {
+                        await step();
+                    } catch (error) {
+                        logger.error('Error during runtime shutdown step', error);
+                    }
                 }
+            },
+        };
+    } catch (error) {
+        if (ownsDb) {
+            try {
+                db.close();
+            } catch {
+                // Ignore cleanup failure when aborting createAppRuntime
             }
-        },
-    };
+        }
+        throw error;
+    }
 }

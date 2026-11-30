@@ -82,7 +82,7 @@ export interface RetrievedMemory {
   score: number;
   breakdown: {
     keyword: number;
-    semantic: number;
+    lexicalOverlap: number;
     person: number;
     topic: number;
     recency: number;

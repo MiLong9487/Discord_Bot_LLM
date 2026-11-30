@@ -34,7 +34,7 @@ PRAGMA temp_store = MEMORY;
 12. `dreaming_runs` — 背景記憶整理（Dreaming）執行紀錄、Watermark 與來源 SHA-256 指紋
 13. `provider_usage_logs` — Provider 呼叫次數、Token 用量、延遲、錯誤與額度耗盡紀錄
 14. `audit_logs` — 管理指令、記憶刪除、安全攔截審計日誌
-15. `command_ownership`（Migration `002`）— 多後端共用 Bot Token 的 Slash Command 所有權與定義雜湊追蹤
+15. `command_ownership`（Migration `002` + `003`）— 多後端共用 Bot Token 的 Slash Command 所有權、`application_id` 與定義雜湊追蹤
 16. `ai_outbound_messages`（Migration `002`）— 本 AI 後端發出的 Discord 訊息 ID 所有權持久化（避免誤判其他後端訊息之 Reply Trigger）
 
 ---
@@ -316,6 +316,8 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 5. **級聯清理衍生摘要與事件**：
    - 查找所有 `tier = 'episodic'` 且 `category = 'summary'` 中，其 `source_message_ids` 與被遺忘記憶重疊，或文本直接命中被遺忘記憶內容/指紋的衍生摘要：立即將該摘要標記 `forgotten`、移出 FTS5，並將對應 `memory_events` 標記 `forgotten`。
    - 若指定同步清除原始對話或為敏感遺忘，將對應 `messages` 標記 `deleted_at` 並覆寫內容為 `[deleted by user]`。
-6. **寫入 `audit_logs`**（僅記錄 `memory_id` 與操作者，不記錄被遺忘的敏感原文）並清除相關 Scope 的 `RecallLedger` 快取。
+6. **寫入 `audit_logs` 並使受影響 Session 失效**：記錄審計日誌（不存被遺忘原文）、中止受影響 Scope/Guild 的進行中回合與背景 Dreaming、將受影響 Scope/Guild 的 `sessions.provider_session_id` 清空並遞增 `generation`（避免續接殘留已遺忘資訊的後端 Session），同時清除對應 `RecallLedger` 快取。
 
-此設計確保滿足核心驗收標準：**「使用者要求忘記資訊後，不會再從衍生摘要、人物檔案或索引中召回該資訊。」**
+> **本機刪除 vs 第三方 Provider 留存邊界**：`/memory forget` 完整清除本機 SQLite 記憶、索引、衍生摘要、人物屬性、歸檔內容與後續 Session 續接；第三方 Coding Agent / LLM Provider 雲端對歷史請求的保留期限依各家服務條款規範，非本專案可強制抹除。
+
+此設計確保滿足核心驗收標準：**「使用者要求忘記資訊後，不會再從本機衍生摘要、人物檔案、索引或續接 Session 中召回該資訊。」**

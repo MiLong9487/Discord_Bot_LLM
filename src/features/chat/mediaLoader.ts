@@ -1,6 +1,9 @@
-import { redactSecrets, type AppLogger } from '../../shared/logging/index.js';
-import { validateExternalUrl, type HostnameLookupFn } from '../../shared/security/index.js';
-import type { FetchLike } from './linkReader.js';
+import type { AppLogger } from '../../shared/logging/index.js';
+import {
+    safeHttpFetch,
+    type FetchLike,
+    type HostnameLookupFn,
+} from '../../shared/security/index.js';
 
 export type SupportedAudioMimeType =
     | 'audio/ogg'
@@ -76,11 +79,7 @@ export function classifyMediaAttachmentRef(ref: MediaAttachmentRef): MediaKind |
     ) {
         return 'audio';
     }
-    if (
-        ct === 'video/mp4' ||
-        ct === 'video/webm' ||
-        ct === 'video/quicktime'
-    ) {
+    if (ct === 'video/mp4' || ct === 'video/webm' || ct === 'video/quicktime') {
         return 'video';
     }
 
@@ -111,12 +110,10 @@ export function detectMediaFromMagic(
 ): { kind: MediaKind; mimeType: SupportedAudioMimeType | SupportedVideoMimeType } | null {
     if (bytes.byteLength < 12) return null;
 
-    // Ogg container (Discord voice messages & .ogg/.opus audio): "OggS"
     if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
         return { kind: 'audio', mimeType: 'audio/ogg' };
     }
 
-    // WAV: "RIFF"...."WAVE"
     if (
         bytes[0] === 0x52 &&
         bytes[1] === 0x49 &&
@@ -130,12 +127,10 @@ export function detectMediaFromMagic(
         return { kind: 'audio', mimeType: 'audio/wav' };
     }
 
-    // FLAC: "fLaC"
     if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
         return { kind: 'audio', mimeType: 'audio/flac' };
     }
 
-    // MP3: "ID3" tag or MPEG audio frame sync
     if (
         (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
         (bytes[0] === 0xff && (bytes[1] === 0xfb || bytes[1] === 0xf3 || bytes[1] === 0xf2))
@@ -143,7 +138,6 @@ export function detectMediaFromMagic(
         return { kind: 'audio', mimeType: 'audio/mpeg' };
     }
 
-    // EBML / WebM: 1A 45 DF A3
     if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
         if (hintKind === 'audio') {
             return { kind: 'audio', mimeType: 'audio/webm' };
@@ -151,7 +145,6 @@ export function detectMediaFromMagic(
         return { kind: 'video', mimeType: 'video/webm' };
     }
 
-    // ISO BMFF (MP4 / M4A / MOV): "ftyp" at offset 4..7
     if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
         const brand = String.fromCharCode(bytes[8]!, bytes[9]!, bytes[10]!, bytes[11]!);
         if (brand === 'qt  ') {
@@ -169,48 +162,10 @@ export function detectMediaFromMagic(
     return null;
 }
 
-async function readBinaryBounded(response: Response, maxBytes: number): Promise<Uint8Array | null> {
-    const contentLengthHeader = response.headers.get('content-length');
-    if (contentLengthHeader) {
-        const declared = Number.parseInt(contentLengthHeader, 10);
-        if (Number.isFinite(declared) && declared > maxBytes) {
-            await response.body?.cancel().catch(() => {});
-            return null;
-        }
-    }
-
-    if (!response.body) {
-        const buf = new Uint8Array(await response.arrayBuffer());
-        return buf.byteLength <= maxBytes ? buf : null;
-    }
-
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-
-    try {
-        while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (!value) continue;
-            total += value.byteLength;
-            if (total > maxBytes) {
-                await reader.cancel().catch(() => {});
-                return null;
-            }
-            chunks.push(value);
-        }
-    } finally {
-        reader.releaseLock();
-    }
-
-    const combined = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-        combined.set(chunk, offset);
-        offset += chunk.byteLength;
-    }
-    return combined;
+function isMediaContentType(contentType: string | null): boolean {
+    if (!contentType) return true;
+    const mime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+    return mime.startsWith('audio/') || mime.startsWith('video/') || mime === 'application/octet-stream';
 }
 
 async function fetchSingleDiscordMedia(
@@ -229,94 +184,47 @@ async function fetchSingleDiscordMedia(
         return null;
     }
 
-    const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    const maxRedirects = options.maxRedirects ?? 2;
-    const controller = new AbortController();
-    const onParentAbort = (): void => controller.abort(options.signal?.reason);
-    if (options.signal) {
-        if (options.signal.aborted) return null;
-        options.signal.addEventListener('abort', onParentAbort, { once: true });
-    }
-    const timer = setTimeout(() => controller.abort(new Error('Media fetch timeout')), options.timeoutMs);
+    const res = await safeHttpFetch(ref.url, {
+        timeoutMs: options.timeoutMs,
+        maxBytes,
+        maxRedirects: options.maxRedirects ?? 2,
+        allowedDomains: TRUSTED_DISCORD_MEDIA_DOMAINS,
+        acceptContentType: isMediaContentType,
+        headers: {
+            'user-agent': 'DiscordBotLLM-MediaReader/1.0 (+read-only)',
+        },
+        fetchImpl: options.fetchImpl,
+        lookup: options.lookup,
+        signal: options.signal,
+        onDiagnostic: (reason, safeUrl) => {
+            options.logger?.debug('Blocked or failed Discord media fetch', { reason, url: safeUrl });
+        },
+    });
 
-    try {
-        let currentUrl = ref.url;
-        let response: Response | null = null;
+    if (!res.ok || res.body.byteLength === 0) return null;
 
-        for (let hop = 0; hop <= maxRedirects; hop++) {
-            const check = await validateExternalUrl(currentUrl, {
-                allowedDomains: TRUSTED_DISCORD_MEDIA_DOMAINS,
-                lookup: options.lookup,
-            });
-            if (!check.ok) {
-                options.logger?.debug('Blocked non-Discord or unsafe media URL', {
-                    reason: check.reason,
-                    url: redactSecrets(currentUrl),
-                });
-                return null;
-            }
-
-            response = await fetchImpl(check.url.toString(), {
-                method: 'GET',
-                redirect: 'manual',
-                signal: controller.signal,
-                headers: {
-                    'user-agent': 'DiscordBotLLM-MediaReader/1.0 (+read-only)',
-                },
-            });
-
-            if (response.status >= 300 && response.status < 400) {
-                const location = response.headers.get('location');
-                await response.body?.cancel().catch(() => {});
-                if (!location || hop === maxRedirects) return null;
-                currentUrl = new URL(location, check.url).toString();
-                continue;
-            }
-            break;
-        }
-
-        if (!response || !response.ok) {
-            await response?.body?.cancel().catch(() => {});
-            return null;
-        }
-
-        const bytes = await readBinaryBounded(response, maxBytes);
-        if (!bytes || bytes.byteLength === 0) return null;
-
-        const detected = detectMediaFromMagic(bytes, expectedKind);
-        if (!detected) {
-            options.logger?.debug('Rejected media attachment with unrecognized magic bytes', {
-                name: ref.name,
-            });
-            return null;
-        }
-
-        // Enforce independent audio/video policy after magic-byte classification too!
-        if (detected.kind === 'audio' && !options.allowAudio) return null;
-        if (detected.kind === 'video' && !options.allowVideo) return null;
-
-        return {
-            kind: detected.kind,
-            mimeType: detected.mimeType,
-            data: Buffer.from(bytes),
+    const detected = detectMediaFromMagic(res.body, expectedKind);
+    if (!detected) {
+        options.logger?.debug('Rejected media attachment with unrecognized magic bytes', {
             name: ref.name,
-            bytes: bytes.byteLength,
-        };
-    } catch (err) {
-        options.logger?.debug('Discord media fetch failed', {
-            name: ref.name,
-            reason: err instanceof Error ? err.message : String(err),
         });
         return null;
-    } finally {
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', onParentAbort);
     }
+
+    if (detected.kind === 'audio' && !options.allowAudio) return null;
+    if (detected.kind === 'video' && !options.allowVideo) return null;
+
+    return {
+        kind: detected.kind,
+        mimeType: detected.mimeType,
+        data: res.body,
+        name: ref.name,
+        bytes: res.body.byteLength,
+    };
 }
 
 /**
- * Downloads and validates Discord CDN audio/video attachments with independent audio/video
- * switches, strict Discord CDN + SSRF enforcement, size caps, and magic-byte verification.
+ * Downloads and validates Discord CDN audio/video attachments via shared SSRF-safe transport.
  */
 export async function fetchSafeDiscordMedia(
     refs: readonly MediaAttachmentRef[],

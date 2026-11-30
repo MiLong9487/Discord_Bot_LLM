@@ -1,8 +1,7 @@
 import type { AppConfig } from '../../shared/config/schema.js';
 import type { BotDatabase } from '../../shared/db/database.js';
 import type { AppLogger as Logger } from '../../shared/logging/index.js';
-import { parseScopeKey } from '../../shared/security/scope.js';
-import type { ConversationScope } from '../../shared/security/scope.js';
+import { evaluateScopePolicy, parseScopeKey, type ConversationScope } from '../../shared/security/index.js';
 import type { GroupChatterState } from './chatterState.js';
 
 export interface ProactiveChannelPolicy {
@@ -93,6 +92,8 @@ export function evaluateProactiveEligibility(
 
 export class ProactiveScheduler {
   private timer: NodeJS.Timeout | null = null;
+  private stopped = false;
+  private activeSweep: Promise<string | null> | null = null;
   private readonly lastTriggerMs = new Map<string, number>();
   private readonly dailyCounters = new Map<string, { dateKey: string; count: number }>();
 
@@ -108,16 +109,23 @@ export class ProactiveScheduler {
 
   public start(): void {
     if (this.timer) return;
+    this.stopped = false;
     this.timer = setInterval(() => {
-      void this.sweep();
+      void this.sweep().catch((err) => {
+        this.logger.warn('Proactive sweep failed', { err });
+      });
     }, this.config.proactive.checkIntervalMs);
     this.timer.unref();
   }
 
-  public stop(): void {
+  public async stop(): Promise<void> {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.activeSweep) {
+      await this.activeSweep.catch(() => {});
     }
   }
 
@@ -192,45 +200,62 @@ export class ProactiveScheduler {
   }
 
   public async sweep(nowMs = Date.now()): Promise<string | null> {
-    const policies = this.listEnabledPolicies();
-    if (policies.length === 0) return null;
-    const todayKey = new Date(nowMs).toISOString().slice(0, 10);
+    if (this.stopped || this.activeSweep) return null;
 
-    for (const policy of policies) {
-      const ledger = this.chatter.getOrCreate(policy.scopeKey);
-      const daily = this.dailyCounters.get(policy.scopeKey);
-      const countToday = daily && daily.dateKey === todayKey ? daily.count : 0;
+    const run = (async (): Promise<string | null> => {
+      const policies = this.listEnabledPolicies();
+      if (policies.length === 0) return null;
+      const todayKey = new Date(nowMs).toISOString().slice(0, 10);
 
-      const check = evaluateProactiveEligibility({
-        policy,
-        nowMs,
-        timezone: this.config.bot.timezone,
-        isBusy: this.isScopeBusy(policy.scopeKey),
-        lastUserMessageAtMs: ledger.lastUserMessageAtMs,
-        lastBotReplyAtMs: ledger.lastBotReplyAtMs,
-        lastProactiveAtMs: this.lastTriggerMs.get(policy.scopeKey) ?? 0,
-        proactiveCountToday: countToday,
-        maxFreshHours: this.config.proactive.maxFreshHours,
-      });
+      for (const policy of policies) {
+        if (this.stopped) return null;
+        const scope = parseScopeKey(policy.scopeKey);
+        if (!scope) continue;
+        if (!evaluateScopePolicy(scope, this.config.discord, this.config.security).allowed) {
+          continue;
+        }
 
-      if (!check.eligible) continue;
-      if (this.rng() > this.config.proactive.triggerChance) continue;
+        const ledger = this.chatter.getOrCreate(policy.scopeKey);
+        const daily = this.dailyCounters.get(policy.scopeKey);
+        const countToday = daily && daily.dateKey === todayKey ? daily.count : 0;
 
-      const scope = parseScopeKey(policy.scopeKey);
-      if (!scope) continue;
+        const check = evaluateProactiveEligibility({
+          policy,
+          nowMs,
+          timezone: this.config.bot.timezone,
+          isBusy: this.isScopeBusy(policy.scopeKey),
+          lastUserMessageAtMs: ledger.lastUserMessageAtMs,
+          lastBotReplyAtMs: ledger.lastBotReplyAtMs,
+          lastProactiveAtMs: this.lastTriggerMs.get(policy.scopeKey) ?? 0,
+          proactiveCountToday: countToday,
+          maxFreshHours: this.config.proactive.maxFreshHours,
+        });
 
-      // Consume cooldown & daily quota BEFORE invoking agent (at most 1 channel per sweep)
-      this.lastTriggerMs.set(policy.scopeKey, nowMs);
-      this.dailyCounters.set(policy.scopeKey, { dateKey: todayKey, count: countToday + 1 });
+        if (!check.eligible) continue;
+        if (this.rng() > this.config.proactive.triggerChance) continue;
 
-      try {
-        await this.onTrigger(scope);
-      } catch (err) {
-        this.logger.warn('Proactive trigger failed', { scopeKey: policy.scopeKey, err });
+        // Consume cooldown & daily quota BEFORE invoking agent (at most 1 channel per sweep)
+        this.lastTriggerMs.set(policy.scopeKey, nowMs);
+        this.dailyCounters.set(policy.scopeKey, { dateKey: todayKey, count: countToday + 1 });
+
+        try {
+          await this.onTrigger(scope);
+        } catch (err) {
+          this.logger.warn('Proactive trigger failed', { scopeKey: policy.scopeKey, err });
+        }
+        return policy.scopeKey;
       }
-      return policy.scopeKey;
-    }
 
-    return null;
+      return null;
+    })();
+
+    this.activeSweep = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeSweep === run) {
+        this.activeSweep = null;
+      }
+    }
   }
 }

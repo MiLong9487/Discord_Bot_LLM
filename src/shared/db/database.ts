@@ -3,16 +3,19 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { MIGRATION_001_INITIAL, type Migration } from './migrations/001_initial.js';
 import { MIGRATION_002_MULTI_BACKEND_OWNERSHIP } from './migrations/002_multi_backend_ownership.js';
+import { MIGRATION_003_COMMAND_OWNERSHIP_APP_ID } from './migrations/003_command_ownership_app_id.js';
 
 export const ALL_MIGRATIONS: readonly Migration[] = [
     MIGRATION_001_INITIAL,
     MIGRATION_002_MULTI_BACKEND_OWNERSHIP,
+    MIGRATION_003_COMMAND_OWNERSHIP_APP_ID,
 ];
 
 export class BotDatabase {
     public readonly sqlite: DatabaseSync;
     public readonly filePath: string;
     private closed = false;
+    private txDepth = 0;
 
     constructor(filePath: string) {
         this.filePath = filePath;
@@ -70,6 +73,28 @@ export class BotDatabase {
     }
 
     public transaction<T>(fn: () => T): T {
+        if (this.txDepth > 0) {
+            const spName = `sp_${this.txDepth}`;
+            this.txDepth++;
+            this.sqlite.exec(`SAVEPOINT ${spName}`);
+            try {
+                const result = fn();
+                this.sqlite.exec(`RELEASE SAVEPOINT ${spName}`);
+                return result;
+            } catch (err) {
+                try {
+                    this.sqlite.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+                    this.sqlite.exec(`RELEASE SAVEPOINT ${spName}`);
+                } catch {
+                    // Already rolled back
+                }
+                throw err;
+            } finally {
+                this.txDepth--;
+            }
+        }
+
+        this.txDepth++;
         this.sqlite.exec('BEGIN IMMEDIATE');
         try {
             const result = fn();
@@ -82,6 +107,8 @@ export class BotDatabase {
                 // Already rolled back
             }
             throw err;
+        } finally {
+            this.txDepth--;
         }
     }
 

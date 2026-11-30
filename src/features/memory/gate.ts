@@ -61,6 +61,12 @@ export class MemoryGate {
     if (candidate.ownerUserId && this.profiles.isMemoryDisabled(originScope, candidate.ownerUserId)) {
       return { accepted: false, reason: 'user_memory_disabled' };
     }
+    if (
+      candidate.profileSlot?.userId &&
+      this.profiles.isMemoryDisabled(originScope, candidate.profileSlot.userId)
+    ) {
+      return { accepted: false, reason: 'user_memory_disabled' };
+    }
 
     // 4. Epistemic quality filter: jokes & low-confidence speculation never enter confirmed semantic facts
     if (

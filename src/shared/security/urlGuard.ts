@@ -15,8 +15,21 @@ export interface ValidateExternalUrlOptions {
 }
 
 export type UrlValidationResult =
-    | { ok: true; url: URL }
+    | { ok: true; url: URL; resolvedIp: string; family: 4 | 6 }
     | { ok: false; reason: string };
+
+/**
+ * Strips credentials, query parameters, and fragments from a URL before logging
+ * so signed CDN query tokens (e.g. Discord attachment auth params) or API keys never hit logs.
+ */
+export function sanitizeUrlForLog(rawUrl: string): string {
+    try {
+        const parsed = new URL(rawUrl);
+        return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    } catch {
+        return '[invalid-url]';
+    }
+}
 
 const BLOCKED_HOSTNAMES = new Set([
     'localhost',
@@ -236,11 +249,12 @@ export async function validateExternalUrl(
         }
     }
 
-    if (net.isIP(host) !== 0) {
+    const ipFamily = net.isIP(host);
+    if (ipFamily !== 0) {
         if (isPrivateOrReservedIp(host)) {
             return { ok: false, reason: 'private_ip_literal' };
         }
-        return { ok: true, url: parsed };
+        return { ok: true, url: parsed, resolvedIp: host, family: ipFamily as 4 | 6 };
     }
 
     const lookup = options.lookup ?? defaultLookup;
@@ -261,5 +275,7 @@ export async function validateExternalUrl(
         }
     }
 
-    return { ok: true, url: parsed };
+    const chosen = addresses[0]!;
+    const chosenFamily = (chosen.family === 6 || net.isIP(chosen.address) === 6 ? 6 : 4) as 4 | 6;
+    return { ok: true, url: parsed, resolvedIp: chosen.address, family: chosenFamily };
 }

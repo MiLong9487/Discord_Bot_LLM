@@ -50,8 +50,8 @@ try {
         const runtime = createAppRuntime({ config, logger });
         if (!runtime.db.checkFts5()) throw new Error('FTS5 probe failed in production install');
         const versions = runtime.db.getAppliedMigrationVersions();
-        if (!versions.includes(1) || !versions.includes(2)) {
-            throw new Error('Expected migrations 1 and 2, got: ' + JSON.stringify(versions));
+        if (!versions.includes(1) || !versions.includes(2) || !versions.includes(3)) {
+            throw new Error('Expected migrations 1, 2, and 3, got: ' + JSON.stringify(versions));
         }
         const commands = await loadCommands(undefined, { commandPrefix: '' });
         if (commands.size < 8) {

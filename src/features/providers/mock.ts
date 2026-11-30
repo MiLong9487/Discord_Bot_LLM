@@ -26,6 +26,7 @@ export interface MockProviderOptions {
   delayMs?: number;
   responder?: MockResponder;
   failWith?: () => ProviderError | null;
+  capabilities?: Partial<ProviderCapabilities>;
 }
 
 export interface RecordedProviderCall {
@@ -37,14 +38,7 @@ export interface RecordedProviderCall {
 export class MockProvider implements AgentProvider {
   public readonly id: ProviderId;
   public readonly displayName: string;
-  public readonly capabilities: ProviderCapabilities = {
-    streaming: true,
-    sessionResume: true,
-    reasoningEffort: true,
-    usageStats: true,
-    toolRestrictionMode: 'mock',
-    supportedEfforts: ['low', 'medium', 'high'],
-  };
+  public readonly capabilities: ProviderCapabilities;
 
   public available: boolean;
   public delayMs: number;
@@ -56,6 +50,16 @@ export class MockProvider implements AgentProvider {
   constructor(options: MockProviderOptions = {}) {
     this.id = options.id ?? 'mock';
     this.displayName = options.displayName ?? `Mock (${this.id})`;
+    this.capabilities = {
+      streaming: true,
+      sessionResume: true,
+      reasoningEffort: true,
+      usageStats: true,
+      supportsAudioVideo: true,
+      toolRestrictionMode: 'mock',
+      supportedEfforts: ['low', 'medium', 'high'],
+      ...options.capabilities,
+    };
     this.available = options.available ?? true;
     this.delayMs = options.delayMs ?? 0;
     this.failWith = options.failWith;

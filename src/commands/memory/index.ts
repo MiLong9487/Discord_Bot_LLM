@@ -1,5 +1,7 @@
 import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import type { DreamingWorker } from '../../features/dreaming/api.js';
 import type { MemoryRetriever, MemoryStore, UserProfileStore } from '../../features/memory/api.js';
+import type { SessionCoordinator, SessionStore } from '../../features/sessions/api.js';
 import type { AppConfig } from '../../shared/config/schema.js';
 import type { BotDatabase } from '../../shared/db/database.js';
 import type { CommandDefinition } from '../../shared/discord/command.js';
@@ -13,6 +15,9 @@ export interface MemoryCommandContext {
     readonly memoryStore: MemoryStore;
     readonly retriever: MemoryRetriever;
     readonly profiles: UserProfileStore;
+    readonly sessions?: SessionStore;
+    readonly coordinator?: SessionCoordinator;
+    readonly dreaming?: DreamingWorker;
 }
 
 export function executeMemoryShow(ctx: MemoryCommandContext, scope: ConversationScope, limit = 15): string {
@@ -64,12 +69,43 @@ export function executeMemoryForget(
         redactArchive: true,
     });
 
-    ctx.retriever.ledger.clearScope(scope.scopeKey);
     const total = result.forgottenMemoryIds.length + result.forgottenSummaryIds.length;
     if (total === 0 && result.rebuiltProfileIds.length === 0) {
         throw new UserActionError(`找不到符合「${target}」且您有權刪除的記憶。`);
     }
-    return `已遺忘 ${result.forgottenMemoryIds.length} 筆記憶、${result.forgottenSummaryIds.length} 筆衍生摘要、${result.forgottenEventIds.length} 筆事件，並同步更新 ${result.rebuiltProfileIds.length} 份人物檔案與索引。`;
+
+    // Invalidate live provider sessions, Delta Ledgers, in-flight turns & Dreaming runs
+    // across all affected scopes so deleted memories cannot linger in resumed sessions.
+    let invalidatedSessions = 0;
+    const invalidatedScopeKeys = new Set<string>(result.affectedScopeKeys);
+    for (const guildId of result.affectedGuildIds) {
+        const guildPrefix = `guild:${guildId}`;
+        ctx.coordinator?.cancelMatching(guildPrefix);
+        ctx.dreaming?.cancelScope(guildPrefix, true);
+        ctx.retriever.ledger.clearMatching(guildPrefix);
+        if (ctx.sessions) {
+            for (const sk of ctx.sessions.invalidateGuild(guildId)) {
+                invalidatedScopeKeys.add(sk);
+                invalidatedSessions++;
+            }
+        }
+    }
+    for (const sk of invalidatedScopeKeys) {
+        ctx.coordinator?.cancelScope(sk);
+        ctx.dreaming?.cancelScope(sk, false);
+        ctx.retriever.ledger.clearScope(sk);
+        if (ctx.sessions && !result.affectedGuildIds.some(gid => sk.startsWith(`guild:${gid}:`))) {
+            if (ctx.sessions.invalidateScope(sk)) {
+                invalidatedSessions++;
+            }
+        }
+    }
+
+    const sessionNote =
+        invalidatedSessions > 0
+            ? `已使 ${invalidatedSessions} 個受影響的對話 Session 失效（下次對話將重新啟動乾淨的後端 Session）。`
+            : '';
+    return `已遺忘 ${result.forgottenMemoryIds.length} 筆記憶、${result.forgottenSummaryIds.length} 筆衍生摘要、${result.forgottenEventIds.length} 筆事件，並同步更新 ${result.rebuiltProfileIds.length} 份人物檔案與索引。${sessionNote}（註：此操作清除本機 SQLite 與後續 Session 續接；第三方推理後端雲端留存受其服務條款規範。）`;
 }
 
 export function executeMemoryTogglePersonal(
@@ -80,14 +116,29 @@ export function executeMemoryTogglePersonal(
     disabled: boolean,
 ): string {
     ctx.profiles.setMemoryDisabled(scope, userId, userName, disabled);
-    ctx.retriever.ledger.clearScope(scope.scopeKey);
+    if (disabled) {
+        if (scope.guildId) {
+            const guildPrefix = `guild:${scope.guildId}`;
+            ctx.coordinator?.cancelMatching(guildPrefix);
+            ctx.dreaming?.cancelScope(guildPrefix, true);
+            ctx.retriever.ledger.clearMatching(guildPrefix);
+            ctx.sessions?.invalidateGuild(scope.guildId);
+        } else {
+            ctx.coordinator?.cancelScope(scope.scopeKey);
+            ctx.dreaming?.cancelScope(scope.scopeKey, false);
+            ctx.retriever.ledger.clearScope(scope.scopeKey);
+            ctx.sessions?.invalidateScope(scope.scopeKey);
+        }
+    } else {
+        ctx.retriever.ledger.clearScope(scope.scopeKey);
+    }
     ctx.db.recordAudit({
         actorUserId: userId,
         action: disabled ? 'memory_disable_personal' : 'memory_enable_personal',
         scopeKey: scope.scopeKey,
     });
     return disabled
-        ? '已停用您在此範圍的個人長期記憶提取與召回（可用 `/memory enable` 重新開啟）。'
+        ? '已停用您在此範圍的個人長期記憶提取、人物建模與召回，並使受影響的活躍後端 Session 失效（既有記憶與一般對話歸檔不會自動刪除，如需刪除請用 `/memory forget`；重新開啟請用 `/memory enable`）。'
         : '已重新啟用您在此範圍的個人長期記憶。';
 }
 

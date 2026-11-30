@@ -76,6 +76,7 @@ export class CodexProvider implements AgentProvider {
     sessionResume: true,
     reasoningEffort: true,
     usageStats: true,
+    supportsAudioVideo: false,
     toolRestrictionMode: 'sandbox_readonly',
     supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
   };

@@ -29,6 +29,8 @@ export interface ForgetResult {
   forgottenEventIds: string[];
   rebuiltProfileIds: string[];
   redactedMessageCount: number;
+  affectedScopeKeys: string[];
+  affectedGuildIds: string[];
 }
 
 export class MemoryStore {
@@ -275,15 +277,17 @@ export class MemoryStore {
 
   public listVisible(
     viewerScope: ConversationScope,
-    options: { limit?: number; tier?: MemoryTier; ownerUserId?: string } = {},
+    options: { limit?: number; tier?: MemoryTier; ownerUserId?: string; nowIso?: string } = {},
   ): MemoryRecord[] {
     const allowedScopes = resolveReadableScopes(viewerScope);
     const placeholders = allowedScopes.map(() => '?').join(',');
-    const params: Array<string | number> = [...allowedScopes];
+    const nowIso = options.nowIso ?? new Date().toISOString();
+    const params: Array<string | number> = [...allowedScopes, nowIso];
     let sql = `
       SELECT m.* FROM memories m
       WHERE m.scope_key IN (${placeholders})
         AND m.status = 'active'
+        AND (m.expires_at IS NULL OR m.expires_at > ?)
     `;
     if (options.tier) {
       sql += ' AND m.tier = ?';
@@ -409,16 +413,24 @@ export class MemoryStore {
     const rebuiltProfiles = new Set<string>();
     const linkedMessageIds = new Set<string>();
     const sensitiveTerms = new Set<string>();
+    const affectedScopeKeys = new Set<string>([input.viewerScope.scopeKey]);
+    const affectedGuildIds = new Set<string>();
 
     if (input.keyword && input.keyword.trim().length >= 2) {
       sensitiveTerms.add(input.keyword.trim().toLowerCase());
     }
+
+    let redactedMessageCount = 0;
 
     this.db.transaction(() => {
       const now = new Date().toISOString();
 
       for (const m of targets) {
         forgottenMemoryIds.push(m.id);
+        affectedScopeKeys.add(m.scopeKey);
+        if (m.scopeType === 'guild' && m.guildId) {
+          affectedGuildIds.add(m.guildId);
+        }
         for (const msgId of m.sourceMessageIds) linkedMessageIds.add(msgId);
         // Extract meaningful phrase tokens from forgotten memory for summary cascade check
         const cleaned = normalizeMemoryText(m.content).toLowerCase();
@@ -450,6 +462,9 @@ export class MemoryStore {
             )
             .run(now, af.id);
           rebuiltProfiles.add(af.profile_id);
+          if (input.viewerScope.guildId) {
+            affectedGuildIds.add(input.viewerScope.guildId);
+          }
         }
       }
 
@@ -484,6 +499,9 @@ export class MemoryStore {
               )
               .run(now, fr.id);
             rebuiltProfiles.add(fr.profile_id);
+            if (input.viewerScope.guildId) {
+              affectedGuildIds.add(input.viewerScope.guildId);
+            }
           }
         }
       }
@@ -507,6 +525,10 @@ export class MemoryStore {
 
         if ((mem.category === 'summary' && sharesSource) || matchesTerm) {
           forgottenSummaryIds.push(mem.id);
+          affectedScopeKeys.add(mem.scopeKey);
+          if (mem.scopeType === 'guild' && mem.guildId) {
+            affectedGuildIds.add(mem.guildId);
+          }
           this.db.sqlite
             .prepare(
               `UPDATE memories
@@ -534,6 +556,10 @@ export class MemoryStore {
         const touchesTerm = [...sensitiveTerms].some((t) => t.length >= 2 && evText.includes(t));
         if (touchesMem || touchesMsg || touchesTerm) {
           forgottenEventIds.push(ev.id);
+          affectedScopeKeys.add(ev.scopeKey);
+          if (ev.guildId) {
+            affectedGuildIds.add(ev.guildId);
+          }
           this.db.sqlite
             .prepare(
               `UPDATE memory_events
@@ -549,6 +575,10 @@ export class MemoryStore {
         this.profiles.rebuildProfileSummary(pid);
       }
 
+      if (input.redactArchive !== false && linkedMessageIds.size > 0) {
+        redactedMessageCount = this.archive.redactByDiscordMessageIds([...linkedMessageIds]);
+      }
+
       this.db.recordAudit({
         actorUserId: input.actorUserId,
         action: 'memory_forget',
@@ -558,14 +588,10 @@ export class MemoryStore {
           forgottenSummaryCount: forgottenSummaryIds.length,
           forgottenEventCount: forgottenEventIds.length,
           rebuiltProfileCount: rebuiltProfiles.size,
+          redactedMessageCount,
         },
       });
     });
-
-    const redactedMessageCount =
-      input.redactArchive !== false && linkedMessageIds.size > 0
-        ? this.archive.redactByDiscordMessageIds([...linkedMessageIds])
-        : 0;
 
     this.logger.info('Memory forget cascade completed', {
       scopeKey: input.viewerScope.scopeKey,
@@ -582,6 +608,8 @@ export class MemoryStore {
       forgottenEventIds,
       rebuiltProfileIds: [...rebuiltProfiles],
       redactedMessageCount,
+      affectedScopeKeys: [...affectedScopeKeys],
+      affectedGuildIds: [...affectedGuildIds],
     };
   }
 

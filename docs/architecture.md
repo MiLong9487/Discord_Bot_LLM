@@ -26,8 +26,8 @@ src/
     multiBackend/                       指令所有權儲存、AI 訊息所有權儲存與非破壞性指令同步器（api.ts）
   shared/
     config/                             Zod 設定 Schema 與環境載入
-    db/                                 SQLite (node:sqlite + FTS5) 與版本化 Migrations（001, 002）
-    security/                           Scope 隔離守衛、SecretFilter、Prompt Injection 框、環境清洗、Process Group
+    db/                                 SQLite (node:sqlite + FTS5) 與版本化 Migrations（001, 002, 003）
+    security/                           Scope 隔離守衛、統一 Scope Policy、SecretFilter、SSRF IP-Pinned HTTP、Prompt Injection 框、環境清洗、Process Group
     discord/                            BotCommand 契約、customId 命名空間、Interaction 錯誤分級、Scope 解析
     logging/                            Winston 輪替日誌、Typed Errors、URL/憑證去敏
 scripts/
@@ -49,22 +49,25 @@ scripts/
 
 1. **非破壞性指令同步（`features/multiBackend/commandSync.ts`）**：
    - 以個別 `GET` / `POST` / `PATCH` / `DELETE` 取代破壞性 `REST.put` 批次覆寫。
-   - 透過 SQLite `command_ownership` 表驗證 `(scope_key, command_name, discord_command_id, owner_instance_id)`，僅修改或刪除本後端擁有的指令，並以 SHA-256 定義雜湊略過未變更指令以節省共用 REST 限流。
+   - 透過 SQLite `command_ownership` 表驗證 `(scope_key, command_name, discord_command_id, owner_instance_id, application_id)`，僅修改或刪除本後端擁有的指令，並以 SHA-256 定義雜湊略過未變更指令以節省共用 REST 限流。
    - 遇到遠端同名但無法確認所有權的指令時**拒絕覆蓋**，記錄診斷建議（可設定 `DISCORD_COMMAND_PREFIX` 避開命名衝突；`DISCORD_COMMAND_CONFLICT_POLICY=skip|abort`）。
-2. **Interaction 嚴格所有權隔離（`app/interactions.ts`）**：
-   - 不在 `client.commands` 的 Slash Command 與 Autocomplete、以及非本專案 `DISCORD_INTERACTION_NAMESPACE` 前綴的 Button/Select/Modal 一律靜默忽略，不呼叫 `reply`、`deferReply` 或任何副作用。
+   - **競爭限制說明**：本地 SQLite 所有權表不是跨主機分散式鎖；Discord REST API 亦無原子化同名建立原語，多後端共存時應由部署端設定互斥 `DISCORD_COMMAND_PREFIX` 或指定單一指令註冊者。
+2. **Interaction 執行期嚴格所有權與 Scope 隔離（`app/interactions.ts`）**：
+   - Slash Command 與 Autocomplete 除比對本地 Handler 外，亦於執行期強制核對 `commandId`、`commandGuildId`（區分 Global vs Guild Scope）、`applicationId` 與持久化 `command_ownership`；未持有所有權或衝突被跳過的同名外部指令一律靜默忽略、零回覆、零副作用（即使 `DISCORD_SYNC_COMMANDS=false` 亦生效）。
+   - 非本專案 `DISCORD_INTERACTION_NAMESPACE` 前綴的 Button/Select/Modal 一律靜默忽略；已持有所有權之指令仍套用統一 `evaluateScopePolicy`（僅全域管理員可於未開放範圍執行維運指令）。
 3. **AI Outbound Message Ownership 與主動 `@mention` 區分（`features/multiBackend/outboundMessageStore.ts` + `features/chat/messageFilter.ts`）**：
    - 本後端發出的每則 Discord 訊息 ID 持久化寫入 SQLite `ai_outbound_messages`。
    - Reply Trigger 僅對已登記為本後端發出的訊息生效；嚴格區分訊息本文中的主動 `<@botId>` 與 Discord Reply 自動產生的 mention，回覆其他共用 Bot 身分後端的訊息時不會誤觸發 AI。
-4. **前置 Allowlist 與可配置非聊天過濾**：
-   - `DISCORD_ALLOWED_GUILD_IDS`、`DISCORD_ALLOWED_CHANNEL_IDS`、`DISCORD_IGNORED_CHANNEL_IDS`、`DISCORD_IGNORE_MESSAGE_PREFIXES`、`DISCORD_IGNORE_MESSAGE_PATTERNS` 均於封存、人物檔案更新、記憶提取與推理前執行。
+4. **統一 Scope Policy 與非聊天過濾**：
+   - `evaluateScopePolicy`（`shared/security/scopePolicy.ts`）於收訊（封存/記憶/推理前）、Slash Command / Component Interaction、主動發言排程與背景 Dreaming 一致強制執行；`DISCORD_IGNORE_MESSAGE_PREFIXES` / `DISCORD_IGNORE_MESSAGE_PATTERNS` 亦於封存前套用。
 5. **非干擾共用 Bot 狀態**：
    - 絕不主動更改 Bot Presence、名稱、頭像，也不訂閱 `GuildVoiceStates`。
 
-## 4. 生命週期與資源釋放
+## 4. 生命週期、SSRF 防護與資源釋放
 
 `startBot()`（[src/app/bootstrap.ts](../src/app/bootstrap.ts)）支援外部 `AbortSignal` 與 `handleSignals` 控制：
-- 預先中止之 Signal 不會配置 Client、DB 或 Lockfile。
-- 啟動期間中止會立刻拒絕並同步清理已建立之 Listener、Runtime、Discord Client 與 `.bot.lock`，防止遲到的 `login()` 完成後復活已停止實例。
+- 預先中止之 Signal 不會配置 Client、DB 或 Lockfile；啟動任一階段拋錯皆自動釋放 `.bot.lock`、DB、Runtime 與 Client。
+- 停機時依序停止收訊與 Coalescer → 停止主動排程 → `SessionCoordinator.shutdown()`（取消進行中回合、拒絕等待中佇列任務並等待結束）→ `DreamingWorker.stop()`（中止並等待背景整理收斂）→ 釋放 Provider → 最後才關閉 SQLite。
 - `stop()` 為冪等函式；即使單一清理步驟拋錯仍會繼續執行其餘資源釋放。
+- 外部連結與 Discord 附件（連結/圖片/音訊/影片）皆共用 `shared/security/safeHttp.ts`，連線直接綁定已驗證 IP（防 DNS Rebinding / TOCTOU）、保留 `Host` / HTTPS SNI 與憑證驗證、繞過 `HTTP(S)_PROXY`、同時限制壓縮前與解壓後大小（防 Zip-bomb），並在日誌中剝離 URL Query 簽章與憑證。
 - 外部 Agent 子程序採 Unix Process Group（`detached: true` + `-pid` `SIGTERM`→`SIGKILL`）確保取消與逾時零孤兒程序。

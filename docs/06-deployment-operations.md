@@ -82,5 +82,6 @@ docker run -d \
   ```bash
   sqlite3 data/bot.sqlite ".backup 'backup-$(date +%F).sqlite'"
   ```
-- **資料保存政策**：原始訊息依 `memory.archiveRetentionDays`（預設 90 天）於 Dreaming 週期自動清理過期記錄；使用者亦可隨時透過 `/memory forget` 或 `/memory disable` 控制個人資料。
-- **異常排查**：透過 Discord `/status` 查看各 Provider 可用性、額度冷卻狀態、待整理訊息數與 FTS5 狀態；所有 Log 為結構化 JSON 並自動遮蔽 Token 與憑證。
+- **資料保存政策**：原始訊息依 `memory.archiveRetentionDays`（預設 90 天）於 Dreaming 週期自動清理過期記錄；使用者亦可隨時透過 `/memory forget` 或 `/memory disable` 控制個人資料（同時使受影響的活躍 Provider Session 失效；第三方 Provider 雲端留存依各家條款規範）。
+- **OS 層權限邊界**：應用層環境清洗、空白 `cwd` 與工具拒絕規則無法單獨等同 OS 層檔案隔離（特別是 `codex --sandbox read-only` 仍可讀取該 Unix 使用者有權讀取的檔案）。正式多租戶或高敏環境建議以專用低權限帳號（`chmod 600 .env`）或容器隔離 Bot 憑證、SQLite 與主機敏感資料。
+- **異常排查**：透過 Discord `/status` 查看各 Provider 可用性、額度冷卻狀態、待整理訊息數與 FTS5 狀態；所有 Log 為結構化 JSON 並自動遮蔽 Token、憑證與附件 URL Query 簽章。

@@ -174,6 +174,7 @@ export async function syncOwnedCommands(options: SyncOwnedCommandsOptions): Prom
                 baseName: cmd.baseName,
                 discordCommandId: newId,
                 ownerInstanceId: options.ownerInstanceId,
+                applicationId: options.clientId,
                 definitionHash: hash,
             });
             report.created.push(cmd.name);
@@ -184,7 +185,8 @@ export async function syncOwnedCommands(options: SyncOwnedCommandsOptions): Prom
         const isVerifiedOwner =
             ownership !== null &&
             ownership.ownerInstanceId === options.ownerInstanceId &&
-            ownership.discordCommandId === existingRemote.id;
+            ownership.discordCommandId === existingRemote.id &&
+            (!ownership.applicationId || ownership.applicationId === options.clientId);
 
         if (!isVerifiedOwner) {
             const conflict: CommandOwnershipConflict = {
@@ -208,6 +210,18 @@ export async function syncOwnedCommands(options: SyncOwnedCommandsOptions): Prom
         }
 
         if (ownership.definitionHash === hash) {
+            // Backfill application_id on legacy v2 ownership rows once verified
+            if (!ownership.applicationId && options.clientId) {
+                options.ownershipStore.upsert({
+                    scopeKey,
+                    commandName: cmd.name,
+                    baseName: cmd.baseName,
+                    discordCommandId: existingRemote.id,
+                    ownerInstanceId: options.ownerInstanceId,
+                    applicationId: options.clientId,
+                    definitionHash: hash,
+                });
+            }
             report.unchanged.push(cmd.name);
             continue;
         }
@@ -221,6 +235,7 @@ export async function syncOwnedCommands(options: SyncOwnedCommandsOptions): Prom
             baseName: cmd.baseName,
             discordCommandId: existingRemote.id,
             ownerInstanceId: options.ownerInstanceId,
+            applicationId: options.clientId,
             definitionHash: hash,
         });
         report.updated.push(cmd.name);

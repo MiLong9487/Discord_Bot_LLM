@@ -3,7 +3,9 @@ import path from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 
 export * from './scope.js';
+export * from './scopePolicy.js';
 export * from './urlGuard.js';
+export * from './safeHttp.js';
 
 const SENSITIVE_MEMORY_PATTERNS: Array<{ reason: string; pattern: RegExp }> = [
     {

@@ -1,4 +1,8 @@
-export { CommandOwnershipStore, type CommandOwnershipRecord } from './commandOwnershipStore.js';
+export {
+    CommandOwnershipStore,
+    type CommandOwnershipRecord,
+    type VerifyOwnedCommandInput,
+} from './commandOwnershipStore.js';
 export { OutboundMessageStore, type RecordOutboundMessageInput } from './outboundMessageStore.js';
 export {
     computeCommandDefinitionHash,

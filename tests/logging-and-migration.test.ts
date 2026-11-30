@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { CommandOwnershipStore, OutboundMessageStore } from '../src/features/multiBackend/api.js';
 import { BotDatabase } from '../src/shared/db/database.js';
 import { MIGRATION_001_INITIAL } from '../src/shared/db/migrations/001_initial.js';
+import { MIGRATION_002_MULTI_BACKEND_OWNERSHIP } from '../src/shared/db/migrations/002_multi_backend_ownership.js';
 import { logInteractionError } from '../src/shared/discord/interactionErrors.js';
 import {
     ConfigurationError,
@@ -103,7 +104,7 @@ describe('Logging Conventions, Typed Errors, Secret Redaction & SQLite v1->v2 Mi
         }
     });
 
-    it('Upgrades an existing v1 SQLite database to v2 without data loss and activates ownership tables', () => {
+    it('Upgrades an existing v1 SQLite database to v3 without data loss and activates ownership tables', () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-mig-test-'));
         const dbPath = path.join(tmpDir, 'legacy-v1.sqlite');
         try {
@@ -125,8 +126,8 @@ describe('Logging Conventions, Typed Errors, Secret Redaction & SQLite v1->v2 Mi
             // 2. Open with BotDatabase and run migrate()
             const db = new BotDatabase(dbPath);
             const applied = db.migrate();
-            expect(applied).toEqual([2]);
-            expect(db.getAppliedMigrationVersions()).toEqual([1, 2]);
+            expect(applied).toEqual([2, 3]);
+            expect(db.getAppliedMigrationVersions()).toEqual([1, 2, 3]);
             expect(db.checkFts5()).toBe(true);
 
             // 3. Existing v1 session row is completely intact
@@ -135,7 +136,7 @@ describe('Logging Conventions, Typed Errors, Secret Redaction & SQLite v1->v2 Mi
                 .get() as { generation: number; active_provider: string };
             expect(sessionRow).toEqual({ generation: 3, active_provider: 'antigravity' });
 
-            // 4. New v2 multi-backend ownership tables are live and operational
+            // 4. New v2/v3 multi-backend ownership tables are live and operational
             const cmdStore = new CommandOwnershipStore(db);
             cmdStore.upsert({
                 scopeKey: 'global',
@@ -143,9 +144,11 @@ describe('Logging Conventions, Typed Errors, Secret Redaction & SQLite v1->v2 Mi
                 baseName: 'status',
                 discordCommandId: 'cmd-1',
                 ownerInstanceId: 'discord-bot-llm',
+                applicationId: 'app-123',
                 definitionHash: 'abc123',
             });
             expect(cmdStore.get('global', 'status')?.discordCommandId).toBe('cmd-1');
+            expect(cmdStore.get('global', 'status')?.applicationId).toBe('app-123');
 
             const outStore = new OutboundMessageStore(db);
             outStore.recordSentMessage({
@@ -155,6 +158,47 @@ describe('Logging Conventions, Typed Errors, Secret Redaction & SQLite v1->v2 Mi
                 guildId: '1',
             });
             expect(outStore.isOwnedMessage('msg-999')).toBe(true);
+            db.close();
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it('Upgrades an existing v2 database to v3 preserving legacy command_ownership rows with empty application_id', () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-mig-v2-'));
+        const dbPath = path.join(tmpDir, 'legacy-v2.sqlite');
+        try {
+            const legacy = new DatabaseSync(dbPath);
+            legacy.exec(MIGRATION_001_INITIAL.sql);
+            legacy.exec(MIGRATION_002_MULTI_BACKEND_OWNERSHIP.sql);
+            legacy
+                .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, ?, ?), (2, ?, ?)')
+                .run('001_initial', '2026-11-29T00:00:00.000Z', '002_multi_backend_ownership', '2026-11-29T01:00:00.000Z');
+            legacy
+                .prepare(
+                    `INSERT INTO command_ownership
+                     (scope_key, command_name, base_name, discord_command_id, owner_instance_id, definition_hash, updated_at)
+                     VALUES ('global', 'status', 'status', 'legacy-cmd-1', 'discord-bot-llm', 'hash1', '2026-11-29T01:00:00.000Z')`,
+                )
+                .run();
+            legacy.close();
+
+            const db = new BotDatabase(dbPath);
+            expect(db.migrate()).toEqual([3]);
+            const cmdStore = new CommandOwnershipStore(db);
+            const row = cmdStore.get('global', 'status');
+            expect(row?.discordCommandId).toBe('legacy-cmd-1');
+            expect(row?.applicationId).toBe('');
+            // Legacy empty application_id remains compatible with runtime ownership check until next sync backfills it
+            expect(
+                cmdStore.isOwnedCommand({
+                    commandId: 'legacy-cmd-1',
+                    commandName: 'status',
+                    scopeKey: 'global',
+                    ownerInstanceId: 'discord-bot-llm',
+                    applicationId: 'app-999',
+                }),
+            ).toBe(true);
             db.close();
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });

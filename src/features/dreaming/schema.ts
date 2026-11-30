@@ -15,11 +15,11 @@ export const DreamingMemoryAddSchema = z.object({
     'explicit',
   ]),
   content: z.string().min(3).max(600),
-  ownerUserId: z.string().optional(),
+  ownerUserId: z.string().nullish().transform((v) => v ?? undefined),
   relatedUserIds: z.array(z.string()).default([]),
   topics: z.array(z.string()).default([]),
   sourceMessageIds: z.array(z.string()).default([]),
-  factKey: z.string().max(120).optional(),
+  factKey: z.string().max(120).nullish().transform((v) => v ?? undefined),
   epistemicStatus: z
     .enum(['confirmed', 'explicit', 'hearsay', 'speculation', 'joke'])
     .default('confirmed'),
@@ -32,7 +32,7 @@ export const DreamingProfileUpdateSchema = z.object({
   displayName: z.string().min(1),
   slotKey: z.string().min(1).max(64),
   value: z.string().min(1).max(200),
-  interactionHabits: z.string().max(300).optional(),
+  interactionHabits: z.string().max(300).nullish().transform((v) => v ?? undefined),
 });
 
 export const DreamingEpisodeSummarySchema = z.object({

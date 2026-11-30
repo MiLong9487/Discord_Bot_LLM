@@ -155,6 +155,7 @@ export class UserProfileStore {
 
   public setInteractionHabits(scope: ConversationScope, userId: string, displayName: string, habits: string): void {
     const profile = this.touchUser(scope, userId, displayName);
+    if (profile.memoryDisabled) return;
     this.db.sqlite
       .prepare('UPDATE user_profiles SET interaction_habits = ?, updated_at = ? WHERE id = ?')
       .run(habits.trim().slice(0, 400), new Date().toISOString(), profile.id);

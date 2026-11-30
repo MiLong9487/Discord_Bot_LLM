@@ -70,32 +70,103 @@ export class SessionStore {
     providerSessionId: string;
     model?: string;
     effort?: ReasoningEffort;
-  }): SessionRecord {
+    expectedGeneration?: number;
+  }): { updated: boolean; session: SessionRecord | null } {
+    const now = new Date().toISOString();
+    const sql =
+      input.expectedGeneration !== undefined
+        ? `UPDATE sessions
+           SET active_provider = ?,
+               provider_session_id = ?,
+               model = COALESCE(?, model),
+               effort = COALESCE(?, effort),
+               needs_handoff = 0,
+               handoff_summary = NULL,
+               turn_count = turn_count + 1,
+               last_active_at = ?,
+               updated_at = ?
+           WHERE scope_key = ? AND generation = ?`
+        : `UPDATE sessions
+           SET active_provider = ?,
+               provider_session_id = ?,
+               model = COALESCE(?, model),
+               effort = COALESCE(?, effort),
+               needs_handoff = 0,
+               handoff_summary = NULL,
+               turn_count = turn_count + 1,
+               last_active_at = ?,
+               updated_at = ?
+           WHERE scope_key = ?`;
+    const params =
+      input.expectedGeneration !== undefined
+        ? [
+            input.activeProvider,
+            input.providerSessionId || null,
+            input.model ?? null,
+            input.effort ?? null,
+            now,
+            now,
+            input.scopeKey,
+            input.expectedGeneration,
+          ]
+        : [
+            input.activeProvider,
+            input.providerSessionId || null,
+            input.model ?? null,
+            input.effort ?? null,
+            now,
+            now,
+            input.scopeKey,
+          ];
+    const info = this.db.sqlite.prepare(sql).run(...params);
+    return {
+      updated: Number(info.changes ?? 0) > 0,
+      session: this.get(input.scopeKey),
+    };
+  }
+
+  /**
+   * Invalidates a single scope's live provider session & handoff without touching long-term memories.
+   * Used after `/memory forget` or `/memory disable` so stale provider-side context is not resumed.
+   */
+  public invalidateScope(scopeKey: string): boolean {
+    const now = new Date().toISOString();
+    const info = this.db.sqlite
+      .prepare(
+        `UPDATE sessions
+         SET generation = generation + 1,
+             provider_session_id = NULL,
+             handoff_summary = NULL,
+             needs_handoff = 0,
+             updated_at = ?
+         WHERE scope_key = ?`,
+      )
+      .run(now, scopeKey);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  /**
+   * Invalidates all live provider sessions belonging to a guild (e.g. after forgetting guild-scoped
+   * memory or disabling personal memory in a guild) and returns all affected scope keys.
+   */
+  public invalidateGuild(guildId: string): string[] {
+    const rows = this.db.sqlite
+      .prepare('SELECT scope_key FROM sessions WHERE guild_id = ?')
+      .all(guildId) as Array<{ scope_key: string }>;
+    if (rows.length === 0) return [];
     const now = new Date().toISOString();
     this.db.sqlite
       .prepare(
         `UPDATE sessions
-         SET active_provider = ?,
-             provider_session_id = ?,
-             model = COALESCE(?, model),
-             effort = COALESCE(?, effort),
-             needs_handoff = 0,
+         SET generation = generation + 1,
+             provider_session_id = NULL,
              handoff_summary = NULL,
-             turn_count = turn_count + 1,
-             last_active_at = ?,
+             needs_handoff = 0,
              updated_at = ?
-         WHERE scope_key = ?`,
+         WHERE guild_id = ?`,
       )
-      .run(
-        input.activeProvider,
-        input.providerSessionId || null,
-        input.model ?? null,
-        input.effort ?? null,
-        now,
-        now,
-        input.scopeKey,
-      );
-    return this.get(input.scopeKey)!;
+      .run(now, guildId);
+    return rows.map((r) => String(r.scope_key));
   }
 
   /**

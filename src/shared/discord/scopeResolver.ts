@@ -1,7 +1,7 @@
 import {
     ChannelType,
     PermissionFlagsBits,
-    type ChatInputCommandInteraction,
+    type Interaction,
     type Message,
 } from 'discord.js';
 import {
@@ -22,22 +22,22 @@ export function resolveMessageScope(msg: Message): ConversationScope {
     return makeChannelScope(msg.guildId, msg.channelId);
 }
 
-export function resolveInteractionScope(interaction: ChatInputCommandInteraction): ConversationScope {
-    if (!interaction.guildId || !interaction.channel || interaction.channel.type === ChannelType.DM) {
+export function resolveInteractionScope(interaction: Interaction): ConversationScope {
+    if (!interaction.guildId || interaction.channel?.type === ChannelType.DM) {
         return makeDmScope(interaction.user.id);
     }
-    if (interaction.channel.isThread()) {
+    if (interaction.channel?.isThread()) {
         return makeThreadScope(
             interaction.guildId,
-            interaction.channelId,
+            interaction.channelId ?? interaction.channel.id,
             interaction.channel.parentId ?? undefined,
         );
     }
-    return makeChannelScope(interaction.guildId, interaction.channelId);
+    return makeChannelScope(interaction.guildId, interaction.channelId ?? 'unknown');
 }
 
 export function resolveInteractionAuth(
-    interaction: ChatInputCommandInteraction,
+    interaction: Interaction,
     adminUserIds: readonly string[],
 ): CommandAuthContext {
     const isGuildAdmin = Boolean(

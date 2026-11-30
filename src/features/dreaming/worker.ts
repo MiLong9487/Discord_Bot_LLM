@@ -9,8 +9,13 @@ import {
   type UserProfileStore,
 } from '../memory/api.js';
 import type { ProviderManager } from '../providers/api.js';
-import { detectSensitiveContent, frameUntrustedBlock } from '../../shared/security/index.js';
-import { parseScopeKey, type ConversationScope } from '../../shared/security/scope.js';
+import {
+  detectSensitiveContent,
+  evaluateScopePolicy,
+  frameUntrustedBlock,
+  parseScopeKey,
+  type ConversationScope,
+} from '../../shared/security/index.js';
 import type { ArchivedMessage, ConversationArchive } from '../sessions/api.js';
 import { DreamingProposalSchema, type DreamingProposal } from './schema.js';
 
@@ -34,6 +39,10 @@ export class DreamingWorker {
   private intervalHandle: NodeJS.Timeout | null = null;
   private queue: Promise<void> = Promise.resolve();
   private readonly pendingScopes = new Set<string>();
+  private readonly activeScopes = new Set<string>();
+  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly inFlightRuns = new Set<Promise<unknown>>();
+  private sweepRunning = false;
   private stopped = false;
 
   constructor(
@@ -52,7 +61,9 @@ export class DreamingWorker {
     this.stopped = false;
     const pollMs = Math.min(this.config.dreaming.intervalMinutes * 60_000, 300_000);
     this.intervalHandle = setInterval(() => {
-      void this.sweepIdleAndScheduled();
+      void this.sweepIdleAndScheduled().catch((err) => {
+        this.logger.warn('Dreaming scheduled sweep failed', { err });
+      });
     }, pollMs);
     this.intervalHandle.unref();
     this.logger.info('DreamingWorker started', {
@@ -62,12 +73,35 @@ export class DreamingWorker {
     });
   }
 
-  public stop(): void {
+  /**
+   * Cancels any in-flight dreaming consolidation for a specific scope (or guild prefix).
+   */
+  public cancelScope(scopeKeyOrGuildPrefix: string, matchPrefix = false): void {
+    for (const [key, controller] of this.activeControllers.entries()) {
+      if (key === scopeKeyOrGuildPrefix || (matchPrefix && key.startsWith(scopeKeyOrGuildPrefix))) {
+        controller.abort();
+      }
+    }
+  }
+
+  /**
+   * Stops scheduling, aborts in-flight dreaming LLM calls, and waits for all active runs
+   * to unwind cleanly so SQLite is never closed underneath a live consolidation.
+   */
+  public async stop(): Promise<void> {
     this.stopped = true;
     if (this.intervalHandle) {
       clearInterval(this.intervalHandle);
       this.intervalHandle = null;
     }
+    for (const controller of this.activeControllers.values()) {
+      controller.abort();
+    }
+    const pending = [...this.inFlightRuns];
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+    await this.queue.catch(() => {});
   }
 
   /**
@@ -76,14 +110,19 @@ export class DreamingWorker {
    */
   public notifyMessage(scope: ConversationScope): void {
     if (!this.config.dreaming.enabled || this.stopped) return;
+    if (!evaluateScopePolicy(scope, this.config.discord, this.config.security).allowed) return;
     const count = this.archive.countUndreamedByScope(scope.scopeKey);
     if (count >= this.config.dreaming.messageThreshold) {
-      this.enqueueScope(scope, 'message_threshold');
+      void this.enqueueScope(scope, 'message_threshold');
     }
   }
 
   public enqueueScope(scope: ConversationScope, reason: DreamingTriggerReason): Promise<void> {
-    if (this.pendingScopes.has(scope.scopeKey)) {
+    if (this.stopped) return Promise.resolve();
+    if (!evaluateScopePolicy(scope, this.config.discord, this.config.security).allowed) {
+      return Promise.resolve();
+    }
+    if (this.pendingScopes.has(scope.scopeKey) || this.activeScopes.has(scope.scopeKey)) {
       return this.queue;
     }
     this.pendingScopes.add(scope.scopeKey);
@@ -108,30 +147,47 @@ export class DreamingWorker {
   }
 
   public async sweepIdleAndScheduled(nowMs = Date.now()): Promise<DreamingRunReport[]> {
-    const reports: DreamingRunReport[] = [];
-    // Prune expired archive & memories opportunistically
-    this.archive.pruneExpired(new Date(nowMs).toISOString());
-    this.memoryStore.pruneExpiredMemories(new Date(nowMs).toISOString());
+    if (this.stopped || this.sweepRunning) return [];
+    this.sweepRunning = true;
 
-    const scopes = this.archive.listScopesWithUndreamed(1);
-    const idleThresholdMs = this.config.dreaming.idleMinutes * 60_000;
+    const run = (async (): Promise<DreamingRunReport[]> => {
+      const reports: DreamingRunReport[] = [];
+      // Prune expired archive & memories opportunistically
+      this.archive.pruneExpired(new Date(nowMs).toISOString());
+      this.memoryStore.pruneExpiredMemories(new Date(nowMs).toISOString());
 
-    for (const item of scopes) {
-      const idleMs = nowMs - Date.parse(item.lastCreatedAt);
-      const hitThreshold = item.count >= this.config.dreaming.messageThreshold;
-      const hitIdle = item.count >= 3 && idleMs >= idleThresholdMs;
-      if (!hitThreshold && !hitIdle) continue;
+      const scopes = this.archive.listScopesWithUndreamed(1);
+      const idleThresholdMs = this.config.dreaming.idleMinutes * 60_000;
 
-      const scope = parseScopeKey(item.scopeKey);
-      if (!scope) continue;
-      const report = await this.consolidateScope(
-        scope,
-        hitThreshold ? 'message_threshold' : 'idle',
-      );
-      reports.push(report);
+      for (const item of scopes) {
+        if (this.stopped) break;
+        const idleMs = nowMs - Date.parse(item.lastCreatedAt);
+        const hitThreshold = item.count >= this.config.dreaming.messageThreshold;
+        const hitIdle = item.count >= 3 && idleMs >= idleThresholdMs;
+        if (!hitThreshold && !hitIdle) continue;
+
+        const scope = parseScopeKey(item.scopeKey);
+        if (!scope) continue;
+        if (!evaluateScopePolicy(scope, this.config.discord, this.config.security).allowed) continue;
+        if (this.activeScopes.has(scope.scopeKey)) continue;
+
+        const report = await this.consolidateScope(
+          scope,
+          hitThreshold ? 'message_threshold' : 'idle',
+        );
+        reports.push(report);
+      }
+
+      return reports;
+    })();
+
+    this.inFlightRuns.add(run);
+    try {
+      return await run;
+    } finally {
+      this.inFlightRuns.delete(run);
+      this.sweepRunning = false;
     }
-
-    return reports;
   }
 
   public async consolidateScope(
@@ -139,6 +195,51 @@ export class DreamingWorker {
     reason: DreamingTriggerReason = 'manual',
   ): Promise<DreamingRunReport> {
     const runId = crypto.randomUUID();
+    const skippedReport = (): DreamingRunReport => ({
+      runId,
+      scopeKey: scope.scopeKey,
+      triggerReason: reason,
+      providerUsed: 'none',
+      messagesProcessed: 0,
+      memoriesAdded: 0,
+      memoriesSuperseded: 0,
+      memoriesMerged: 0,
+      summaryCreated: false,
+      status: 'skipped',
+    });
+
+    if (this.stopped) return skippedReport();
+    if (!evaluateScopePolicy(scope, this.config.discord, this.config.security).allowed) {
+      return skippedReport();
+    }
+
+    // Strict per-scope single-flight lock shared across notifyMessage, sweep, and manual triggers
+    if (this.activeScopes.has(scope.scopeKey)) {
+      return skippedReport();
+    }
+    this.activeScopes.add(scope.scopeKey);
+    const controller = new AbortController();
+    this.activeControllers.set(scope.scopeKey, controller);
+
+    const exec = this.executeScopeConsolidation(runId, scope, reason, controller.signal);
+    this.inFlightRuns.add(exec);
+    try {
+      return await exec;
+    } finally {
+      this.inFlightRuns.delete(exec);
+      if (this.activeControllers.get(scope.scopeKey) === controller) {
+        this.activeControllers.delete(scope.scopeKey);
+      }
+      this.activeScopes.delete(scope.scopeKey);
+    }
+  }
+
+  private async executeScopeConsolidation(
+    runId: string,
+    scope: ConversationScope,
+    reason: DreamingTriggerReason,
+    signal: AbortSignal,
+  ): Promise<DreamingRunReport> {
     const startedAt = new Date().toISOString();
     const messages = this.archive.getUndreamedByScope(
       scope.scopeKey,
@@ -176,50 +277,98 @@ export class DreamingWorker {
       let providerUsed = 'rule-based';
 
       if (this.useLlmConsolidation) {
-        const llmAttempt = await this.tryLlmProposal(scope, messages, preferredProvider, modelName);
+        const llmAttempt = await this.tryLlmProposal(scope, messages, preferredProvider, modelName, signal);
         if (llmAttempt) {
           proposal = llmAttempt.proposal;
           providerUsed = llmAttempt.providerUsed;
         }
       }
 
-      if (!proposal) {
-        proposal = this.buildRuleBasedProposal(scope, messages);
+      // Re-validate cancellation & shutdown AFTER slow external LLM inference (before touching SQLite!)
+      if (signal.aborted || this.stopped) {
+        this.markRunAborted(runId, 'cancelled_or_stopped');
+        return {
+          runId,
+          scopeKey: scope.scopeKey,
+          triggerReason: reason,
+          providerUsed,
+          messagesProcessed: 0,
+          memoriesAdded: 0,
+          memoriesSuperseded: 0,
+          memoriesMerged: 0,
+          summaryCreated: false,
+          status: 'skipped',
+          errorMessage: 'cancelled_or_stopped',
+        };
+      }
+
+      // Re-verify that source messages were not deleted or forgotten while LLM was running
+      const validLiveMessages = this.filterStillValidMessages(messages);
+      if (validLiveMessages.length === 0) {
+        this.markRunAborted(runId, 'source_messages_invalidated');
+        return {
+          runId,
+          scopeKey: scope.scopeKey,
+          triggerReason: reason,
+          providerUsed,
+          messagesProcessed: 0,
+          memoriesAdded: 0,
+          memoriesSuperseded: 0,
+          memoriesMerged: 0,
+          summaryCreated: false,
+          status: 'skipped',
+          errorMessage: 'source_messages_invalidated',
+        };
+      }
+
+      // If any source message was forgotten mid-flight, discard stale LLM proposal and fall back to live valid messages
+      if (validLiveMessages.length < messages.length) {
+        proposal = this.buildRuleBasedProposal(scope, validLiveMessages);
         providerUsed = 'rule-based';
       }
 
-      const applied = this.applyValidatedProposal(scope, messages, proposal);
-      this.archive.markDreamed(messages.map((m) => m.id));
+      if (!proposal) {
+        proposal = this.buildRuleBasedProposal(scope, validLiveMessages);
+        providerUsed = 'rule-based';
+      }
 
-      const watermarkId = messages[messages.length - 1]?.id ?? null;
-      this.db.sqlite
-        .prepare(
-          `UPDATE dreaming_runs
-           SET provider_name = ?,
-               memories_added = ?,
-               memories_superseded = ?,
-               memories_merged = ?,
-               watermark_message_id = ?,
-               status = 'completed',
-               finished_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          providerUsed,
-          applied.memoriesAdded,
-          applied.memoriesSuperseded,
-          applied.memoriesMerged,
-          watermarkId,
-          new Date().toISOString(),
-          runId,
-        );
+      // Atomic SQLite transaction: apply memories/profiles/events + mark messages dreamed + mark run completed
+      const applied = this.db.transaction(() => {
+        const res = this.applyValidatedProposal(scope, validLiveMessages, proposal!);
+        this.archive.markDreamed(validLiveMessages.map((m) => m.id));
+        const watermarkId = validLiveMessages[validLiveMessages.length - 1]?.id ?? null;
+        this.db.sqlite
+          .prepare(
+            `UPDATE dreaming_runs
+             SET provider_name = ?,
+                 messages_processed = ?,
+                 memories_added = ?,
+                 memories_superseded = ?,
+                 memories_merged = ?,
+                 watermark_message_id = ?,
+                 status = 'completed',
+                 finished_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            providerUsed,
+            validLiveMessages.length,
+            res.memoriesAdded,
+            res.memoriesSuperseded,
+            res.memoriesMerged,
+            watermarkId,
+            new Date().toISOString(),
+            runId,
+          );
+        return res;
+      });
 
       return {
         runId,
         scopeKey: scope.scopeKey,
         triggerReason: reason,
         providerUsed,
-        messagesProcessed: messages.length,
+        messagesProcessed: validLiveMessages.length,
         memoriesAdded: applied.memoriesAdded,
         memoriesSuperseded: applied.memoriesSuperseded,
         memoriesMerged: applied.memoriesMerged,
@@ -228,11 +377,7 @@ export class DreamingWorker {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.db.sqlite
-        .prepare(
-          `UPDATE dreaming_runs SET status = 'failed', error_message = ?, finished_at = ? WHERE id = ?`,
-        )
-        .run(msg.slice(0, 500), new Date().toISOString(), runId);
+      this.markRunAborted(runId, msg);
       return {
         runId,
         scopeKey: scope.scopeKey,
@@ -249,11 +394,36 @@ export class DreamingWorker {
     }
   }
 
+  private markRunAborted(runId: string, reason: string): void {
+    try {
+      this.db.sqlite
+        .prepare(`UPDATE dreaming_runs SET status = 'failed', error_message = ?, finished_at = ? WHERE id = ?`)
+        .run(reason.slice(0, 500), new Date().toISOString(), runId);
+    } catch {
+      // Ignore if DB already closed during shutdown
+    }
+  }
+
+  private filterStillValidMessages(messages: ArchivedMessage[]): ArchivedMessage[] {
+    if (messages.length === 0) return [];
+    const ids = messages.map((m) => m.id);
+    const ph = ids.map(() => '?').join(',');
+    const liveRows = this.db.sqlite
+      .prepare(
+        `SELECT id FROM messages
+         WHERE id IN (${ph}) AND deleted_at IS NULL AND dreamed_at IS NULL`,
+      )
+      .all(...ids) as Array<{ id: number }>;
+    const liveSet = new Set(liveRows.map((r) => Number(r.id)));
+    return messages.filter((m) => liveSet.has(m.id));
+  }
+
   private async tryLlmProposal(
     scope: ConversationScope,
     messages: ArchivedMessage[],
     preferredProvider: ProviderId,
     model?: string,
+    signal?: AbortSignal,
   ): Promise<{ proposal: DreamingProposal; providerUsed: string } | null> {
     const existing = this.memoryStore.listVisible(scope, { limit: 25 });
     const transcript = messages
@@ -274,7 +444,8 @@ export class DreamingWorker {
       '2. 若使用者修正偏好或事實，請填入相同 factKey 以便程式端覆寫舊記憶。',
       '3. 若有明顯重複記憶，可在 merges 指定 keepId / mergeIds / mergedContent。',
       '4. 每筆建議必須附上來源 sourceMessageIds（來自對話中的 msg:... ID）。',
-      '5. 輸出格式必須符合 JSON：{ "memoriesToAdd": [...], "profileUpdates": [...], "episodeSummary": { "title", "summary", "participants", "topics", "sourceMessageIds" } | null, "merges": [...], "invalidateIds": [...] }',
+      '5. 輸出格式必須嚴格符合 JSON Schema：',
+      '   { "memoriesToAdd": [{ "tier": "episodic"|"semantic"|"self", "category": "fact"|"preference"|"event"|"relationship"|"inside_joke"|"group_lore"|"commitment"|"summary"|"self_experience", "content": "記憶內容", "ownerUserId": "可選uid", "relatedUserIds": [], "topics": [], "sourceMessageIds": ["msgId"], "factKey": "可選key", "epistemicStatus": "confirmed"|"hearsay"|"speculation"|"joke", "importance": 0.65, "confidence": 0.75 }], "profileUpdates": [{ "userId": "uid", "displayName": "暱稱", "slotKey": "欄位名", "value": "內容" }], "episodeSummary": { "title": "標題", "summary": "摘要", "participants": [], "topics": [], "sourceMessageIds": ["msgId"] } | null, "merges": [], "invalidateIds": [] }',
     ].join('\n');
 
     const userPrompt = [
@@ -296,6 +467,7 @@ export class DreamingWorker {
           purpose: 'dreaming',
           allowWebSearch: false,
         },
+        signal,
       });
       const jsonStr = extractFirstJsonObject(res.text);
       if (!jsonStr) return null;

@@ -92,15 +92,28 @@ export class ProviderManager {
 
   public async initAll(): Promise<void> {
     for (const provider of this.providers.values()) {
-      await provider.init();
-      const avail = await provider.checkAvailability();
-      this.availabilityCache.set(provider.id, avail);
-      this.logger.info('Provider probed', {
-        provider: provider.id,
-        available: avail.available,
-        version: avail.version,
-        reason: avail.reason,
-      });
+      try {
+        await provider.init();
+        const avail = await provider.checkAvailability();
+        this.availabilityCache.set(provider.id, avail);
+        this.logger.info('Provider probed', {
+          provider: provider.id,
+          available: avail.available,
+          version: avail.version,
+          reason: avail.reason,
+        });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        this.availabilityCache.set(provider.id, {
+          available: false,
+          reason: `init_failed: ${reason}`,
+          checkedAt: new Date(this.now()).toISOString(),
+        });
+        this.logger.warn('Provider initialization failed; marking unavailable', {
+          provider: provider.id,
+          reason,
+        });
+      }
     }
   }
 
@@ -183,6 +196,7 @@ export class ProviderManager {
       } else if (isFallback) {
         req = { ...req, providerSessionId: undefined, model: undefined };
       }
+      req = adaptRequestForCapabilities(provider, req);
 
       attempted++;
       const startMs = this.now();
@@ -207,11 +221,11 @@ export class ProviderManager {
         if (pErr.code === 'SESSION_EXPIRED' && req.providerSessionId) {
           this.logger.warn('Provider session expired; retrying with fresh session', { provider: candidateId });
           try {
-            const freshReq: SendMessageRequest = {
+            const freshReq = adaptRequestForCapabilities(provider, {
               ...req,
               ...(options.onFallbackSwitch ? options.onFallbackSwitch(candidateId) : {}),
               providerSessionId: undefined,
-            };
+            });
             const retryRes = await provider.sendMessage(freshReq, options.callbacks, options.signal);
             this.cooldowns.delete(candidateId);
             this.recordUsage(candidateId, freshReq, retryRes, 'ok', undefined, this.now() - startMs);
@@ -221,6 +235,10 @@ export class ProviderManager {
               retryErr instanceof ProviderError
                 ? retryErr
                 : new ProviderError(candidateId, 'INTERNAL_ERROR', String(retryErr));
+            if (rpErr.code === 'CANCELLED') {
+              this.recordUsage(candidateId, req, undefined, 'cancelled', rpErr.code, this.now() - startMs);
+              throw rpErr;
+            }
             this.handleFailureCooldown(candidateId, rpErr);
             this.recordUsage(candidateId, req, undefined, mapLogStatus(rpErr.code), rpErr.code, this.now() - startMs);
             errors.push(rpErr);
@@ -336,6 +354,34 @@ export class ProviderManager {
       this.logger.warn('Failed to persist provider usage log', { err });
     }
   }
+}
+
+function adaptRequestForCapabilities(
+  provider: AgentProvider,
+  req: SendMessageRequest,
+): SendMessageRequest {
+  if (!req.media || req.media.length === 0) return req;
+  if (provider.capabilities.supportsAudioVideo) return req;
+
+  const kinds = [...new Set(req.media.map((m) => (m.kind === 'audio' ? '音訊' : '影片')))].join('／');
+  const names = req.media
+    .map((m) => m.name)
+    .filter((n): n is string => Boolean(n))
+    .slice(0, 3)
+    .join(', ');
+  const notice =
+    `\n\n[系統提示：使用者附帶了 ${req.media.length} 個${kinds}附件` +
+    (names ? `（${names}）` : '') +
+    `，但目前使用的推理後端（${provider.displayName}）不支援直接讀取音訊或影片。` +
+    '請如實告知使用者目前無法聽取或觀看該附件，切勿假裝已理解附件內容。]';
+
+  return {
+    ...req,
+    media: undefined,
+    userPrompt: req.userPrompt.includes('不支援直接讀取音訊或影片')
+      ? req.userPrompt
+      : `${req.userPrompt}${notice}`,
+  };
 }
 
 function mapLogStatus(code: ProviderError['code']): 'quota_exhausted' | 'timeout' | 'cancelled' | 'error' {

@@ -244,9 +244,21 @@ describe('Multi-Backend Shared Discord Bot Token Coexistence', () => {
         expect(isOwnedCustomId(ownedId, h.config.discord.interactionNamespace)).toBe(true);
         expect(isOwnedCustomId('otherbackend:panel:next', h.config.discord.interactionNamespace)).toBe(false);
 
-        // 4. Owned Slash Command (`/status`) executes cleanly
-        const ownedSlash = {
+        // 4. Owned Slash Command (`/status`) with verified persistent ownership executes cleanly
+        h.runtime.commandOwnership.upsert({
+            scopeKey: 'global',
             commandName: 'status',
+            baseName: 'status',
+            discordCommandId: 'owned-status-id',
+            ownerInstanceId: h.config.discord.commandOwnerId,
+            applicationId: h.config.discord.clientId || 'app-owned',
+            definitionHash: 'hash-status',
+        });
+        const ownedSlash = {
+            commandId: 'owned-status-id',
+            commandName: 'status',
+            commandGuildId: null,
+            applicationId: h.config.discord.clientId || 'app-owned',
             guildId: '100000000000000001',
             channelId: '200000000000000001',
             channel: { type: ChannelType.GuildText, isThread: () => false },
@@ -263,6 +275,139 @@ describe('Multi-Backend Shared Discord Bot Token Coexistence', () => {
         client.emit(Events.InteractionCreate, ownedSlash as unknown as Interaction);
         await flush();
         expect(ownedSlash.reply).toHaveBeenCalledTimes(1);
+
+        dispose();
+        await h.cleanup();
+    });
+
+    it('Runtime Interaction Router strictly verifies commandId, scope, applicationId, and scope policy (zero execution on foreign same-name commands)', async () => {
+        const h = createTestHarness({
+            discordOverrides: {
+                clientId: 'app-primary',
+                devGuildId: 'guild-1',
+                commandScope: 'guild',
+                commandOwnerId: 'ai-backend-1',
+                commandConflictPolicy: 'skip',
+                commandSyncDelayMs: 0,
+                allowedGuildIds: ['guild-1'],
+                allowedChannelIds: ['chan-allowed'],
+            },
+            adminUserIds: ['global-admin'],
+        });
+        const client = new EventEmitter() as unknown as Client;
+        const commands = await loadCommands(undefined, { commandPrefix: '' });
+        client.commands = commands;
+
+        // Simulate another backend owning `/status` on guild-1 while we sync the remaining commands
+        const fake = createFakeDiscordRest([
+            { id: 'foreign-status-id', name: 'status', description: 'Foreign status command' },
+        ]);
+        const [report] = await syncApplicationCommands(h.runtime, commands, { restClient: fake.rest });
+        expect(report!.conflicts.map(c => c.commandName)).toEqual(['status']);
+        const ourStopId = h.runtime.commandOwnership.get('guild:guild-1', 'stop')?.discordCommandId;
+        expect(ourStopId).toBeTruthy();
+
+        const dispose = registerInteractions(client, h.runtime);
+        const flush = () => new Promise(resolve => setImmediate(resolve));
+
+        const makeSlash = (overrides: Record<string, unknown>) => ({
+            commandId: ourStopId,
+            commandName: 'stop',
+            commandGuildId: 'guild-1',
+            applicationId: 'app-primary',
+            guildId: 'guild-1',
+            channelId: 'chan-allowed',
+            channel: { type: ChannelType.GuildText, isThread: () => false },
+            user: { id: 'u1', tag: 'user#0001' },
+            memberPermissions: null,
+            isChatInputCommand: () => true,
+            isAutocomplete: () => false,
+            isRepliable: () => true,
+            replied: false,
+            deferred: false,
+            reply: vi.fn(async () => {}),
+            deferReply: vi.fn(async () => {}),
+            followUp: vi.fn(async () => {}),
+            ...overrides,
+        });
+
+        // 1. Conflicting skipped `/status` invoked with foreign commandId -> ZERO reply, ZERO execution!
+        const foreignStatus = makeSlash({
+            commandId: 'foreign-status-id',
+            commandName: 'status',
+            commandGuildId: 'guild-1',
+        });
+        client.emit(Events.InteractionCreate, foreignStatus as unknown as Interaction);
+        await flush();
+        expect(foreignStatus.reply).not.toHaveBeenCalled();
+        expect(foreignStatus.deferReply).not.toHaveBeenCalled();
+
+        // 2. Same commandName & commandId but WRONG scope (global instead of guild:guild-1) -> ZERO reply!
+        const wrongScopeStop = makeSlash({
+            commandId: ourStopId,
+            commandName: 'stop',
+            commandGuildId: null,
+        });
+        client.emit(Events.InteractionCreate, wrongScopeStop as unknown as Interaction);
+        await flush();
+        expect(wrongScopeStop.reply).not.toHaveBeenCalled();
+
+        // 3. Same commandName & commandId but WRONG applicationId -> ZERO reply!
+        const wrongAppStop = makeSlash({
+            commandId: ourStopId,
+            commandName: 'stop',
+            applicationId: 'app-different',
+        });
+        client.emit(Events.InteractionCreate, wrongAppStop as unknown as Interaction);
+        await flush();
+        expect(wrongAppStop.reply).not.toHaveBeenCalled();
+
+        // 4. Autocomplete for same-name command with foreign commandId -> ZERO respond!
+        const autoHandler = vi.fn(async () => {});
+        const statusDef = commands.get('status')!;
+        commands.set('status', { ...statusDef, handleAutocomplete: autoHandler });
+        const foreignAuto = {
+            commandId: 'foreign-status-id',
+            commandName: 'status',
+            commandGuildId: 'guild-1',
+            applicationId: 'app-primary',
+            guildId: 'guild-1',
+            channelId: 'chan-allowed',
+            channel: { type: ChannelType.GuildText, isThread: () => false },
+            user: { id: 'u1', tag: 'user#0001' },
+            memberPermissions: null,
+            isChatInputCommand: () => false,
+            isAutocomplete: () => true,
+            isRepliable: () => false,
+            respond: vi.fn(async () => {}),
+        };
+        client.emit(Events.InteractionCreate, foreignAuto as unknown as Interaction);
+        await flush();
+        expect(autoHandler).not.toHaveBeenCalled();
+
+        // 5. Owned `/stop` in DISALLOWED channel -> blocked for regular user, allowed for Global Admin!
+        const disallowedChanUser = makeSlash({ channelId: 'chan-other', user: { id: 'u1', tag: 'u1#0001' } });
+        client.emit(Events.InteractionCreate, disallowedChanUser as unknown as Interaction);
+        await flush();
+        expect(disallowedChanUser.reply).toHaveBeenCalledWith(
+            expect.objectContaining({ content: expect.stringContaining('未開放') }),
+        );
+
+        const disallowedChanAdmin = makeSlash({
+            channelId: 'chan-other',
+            user: { id: 'global-admin', tag: 'admin#0001' },
+        });
+        client.emit(Events.InteractionCreate, disallowedChanAdmin as unknown as Interaction);
+        await flush();
+        expect(disallowedChanAdmin.reply).toHaveBeenCalledWith(
+            expect.objectContaining({ content: expect.stringContaining('生成任務') }),
+        );
+
+        // 6. Owned `/stop` in allowed channel executes cleanly!
+        const allowedStop = makeSlash({});
+        client.emit(Events.InteractionCreate, allowedStop as unknown as Interaction);
+        await flush();
+        expect(allowedStop.reply).toHaveBeenCalledTimes(1);
 
         dispose();
         await h.cleanup();

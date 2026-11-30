@@ -36,6 +36,7 @@ export interface ProviderCapabilities {
   sessionResume: boolean;
   reasoningEffort: boolean;
   usageStats: boolean;
+  supportsAudioVideo?: boolean;
   toolRestrictionMode: 'schema_disabled' | 'policy_deny' | 'sandbox_readonly' | 'mock';
   supportedEfforts: ReasoningEffort[];
 }

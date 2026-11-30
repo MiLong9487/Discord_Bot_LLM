@@ -138,6 +138,7 @@ export class AntigravityProvider implements AgentProvider {
     sessionResume: true,
     reasoningEffort: true,
     usageStats: true,
+    supportsAudioVideo: true,
     toolRestrictionMode: 'policy_deny',
     supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
   };

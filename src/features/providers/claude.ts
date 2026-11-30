@@ -79,6 +79,7 @@ export class ClaudeCodeProvider implements AgentProvider {
     sessionResume: true,
     reasoningEffort: true,
     usageStats: true,
+    supportsAudioVideo: false,
     toolRestrictionMode: 'schema_disabled',
     supportedEfforts: ['low', 'medium', 'high'],
   };

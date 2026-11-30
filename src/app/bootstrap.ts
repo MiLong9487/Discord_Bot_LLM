@@ -27,6 +27,7 @@ export interface StartBotOptions {
     handleSignals?: boolean;
     acquireLock?: boolean;
     syncCommands?: boolean;
+    enforceCommandOwnership?: boolean;
     signal?: AbortSignal;
 }
 
@@ -57,26 +58,62 @@ export async function startBot(options: StartBotOptions = {}): Promise<StartedBo
         });
 
     const releaseLock = options.acquireLock === false ? () => {} : acquireLockfile(config.paths.dataDir);
-    const runtime = options.runtime ?? createAppRuntime({ config, logger });
+    const ownsRuntime = !options.runtime;
+    let runtime: AppRuntime | undefined;
+    let client: Client | undefined;
+    const disposers: Array<() => Promise<void> | void> = [];
 
-    // Minimal intents only — intentionally omits GuildVoiceStates and never modifies Presence/avatar/voice!
-    const client =
-        options.clientFactory?.() ??
-        new Client({
-            intents: [
-                GatewayIntentBits.Guilds,
-                GatewayIntentBits.GuildMessages,
-                GatewayIntentBits.DirectMessages,
-                GatewayIntentBits.MessageContent,
-            ],
-            partials: [Partials.Channel, Partials.Message],
-        });
-    client.commands = new Collection();
+    try {
+        runtime = options.runtime ?? createAppRuntime({ config, logger });
 
-    const disposers: Array<() => Promise<void> | void> = [
-        registerInteractions(client, runtime),
-        registerMessageRouter(client, runtime),
-    ];
+        // Minimal intents only — intentionally omits GuildVoiceStates and never modifies Presence/avatar/voice!
+        client =
+            options.clientFactory?.() ??
+            new Client({
+                intents: [
+                    GatewayIntentBits.Guilds,
+                    GatewayIntentBits.GuildMessages,
+                    GatewayIntentBits.DirectMessages,
+                    GatewayIntentBits.MessageContent,
+                ],
+                partials: [Partials.Channel, Partials.Message],
+            });
+        client.commands = new Collection();
+
+        disposers.push(
+            registerInteractions(client, runtime, {
+                enforceCommandOwnership: options.enforceCommandOwnership ?? true,
+            }),
+            registerMessageRouter(client, runtime),
+        );
+    } catch (initError) {
+        for (const dispose of disposers) {
+            try {
+                await dispose();
+            } catch {
+                // Best-effort cleanup on init error
+            }
+        }
+        if (client) {
+            try {
+                await client.destroy();
+            } catch {
+                // Best-effort cleanup
+            }
+        }
+        if (runtime && ownsRuntime) {
+            try {
+                await runtime.stop();
+            } catch {
+                // Best-effort cleanup
+            }
+        }
+        releaseLock();
+        throw initError;
+    }
+
+    const activeRuntime = runtime;
+    const activeClient = client;
 
     const onReady = (ready: Client<true>): void => {
         logger.info(`Ready! Logged in as ${ready.user.tag}`, {
@@ -84,7 +121,7 @@ export async function startBot(options: StartBotOptions = {}): Promise<StartedBo
             guildCount: ready.guilds.cache.size,
         });
     };
-    client.once(Events.ClientReady, onReady);
+    activeClient.once(Events.ClientReady, onReady);
 
     let stopped = false;
     let stopPromise: Promise<void> | null = null;
@@ -94,7 +131,7 @@ export async function startBot(options: StartBotOptions = {}): Promise<StartedBo
         if (stopPromise) return stopPromise;
         stopped = true;
         options.signal?.removeEventListener('abort', onAbortSignal);
-        client.off(Events.ClientReady, onReady);
+        activeClient.off(Events.ClientReady, onReady);
         process.off('SIGTERM', onProcessSignal);
         process.off('SIGINT', onProcessSignal);
 
@@ -103,9 +140,9 @@ export async function startBot(options: StartBotOptions = {}): Promise<StartedBo
         stopPromise = (async () => {
             const steps: Array<() => Promise<void> | void> = [
                 ...disposers,
-                () => runtime.stop(),
+                () => activeRuntime.stop(),
                 async () => {
-                    await client.destroy();
+                    await activeClient.destroy();
                 },
                 () => releaseLock(),
             ];
@@ -143,23 +180,23 @@ export async function startBot(options: StartBotOptions = {}): Promise<StartedBo
 
     const startup = async (): Promise<void> => {
         ensureRunning();
-        await runtime.start();
+        await activeRuntime.start();
         ensureRunning();
 
-        const loadedCommands = await loadCommands(client, {
+        const loadedCommands = await loadCommands(activeClient, {
             commandPrefix: config.discord.commandPrefix,
         });
         ensureRunning();
 
         if (options.syncCommands !== false) {
-            await syncApplicationCommands(runtime, loadedCommands, {
+            await syncApplicationCommands(activeRuntime, loadedCommands, {
                 restClient: options.restClient,
                 signal: options.signal,
             });
         }
         ensureRunning();
 
-        await client.login(config.discord.token);
+        await activeClient.login(config.discord.token);
         ensureRunning();
     };
 
@@ -172,5 +209,5 @@ export async function startBot(options: StartBotOptions = {}): Promise<StartedBo
         rejectStartup = undefined;
     }
 
-    return { client, runtime, stop };
+    return { client: activeClient, runtime: activeRuntime, stop };
 }

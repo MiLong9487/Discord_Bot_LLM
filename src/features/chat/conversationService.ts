@@ -180,11 +180,11 @@ export class ConversationService {
         this.proactive.start();
     }
 
-    public stop(): void {
+    public async stop(): Promise<void> {
         this.stopped = true;
-        this.proactive.stop();
         this.coalescer.clearAll();
-        this.deps.coordinator.cancelAll();
+        await this.proactive.stop();
+        await this.deps.coordinator.shutdown();
         this.scopeAdapters.clear();
         this.scopeMeta.clear();
     }
@@ -335,6 +335,7 @@ export class ConversationService {
                     model: this.deps.providerManager.getDefaultModelFor(defaultProvider),
                     effort: this.deps.providerManager.getDefaultEffortFor(defaultProvider),
                 });
+                const turnGeneration = session.generation;
 
                 const participantIds = Array.from(new Set(batch.messages.map(m => m.authorId)));
                 const queryText = batch.messages.map(m => m.content).join('\n');
@@ -348,16 +349,22 @@ export class ConversationService {
                     .filter(m => !batchMsgIds.has(m.discordMessageId))
                     .slice(-8);
 
-                const recalled = this.deps.retriever.retrieve({
+                const useDeltaForPrimary = !session.needsHandoff && this.deps.config.memory.enableDeltaLedger;
+                const recallBaseOptions = {
                     scope: batch.scope,
                     queryText,
                     participantUserIds: participantIds,
                     activeTopics: ledger.activeTopic ? [ledger.activeTopic] : [],
                     excludeMessageIds: recentAmbient.map(m => m.discordMessageId),
-                    sessionGeneration: session.generation,
-                    useDeltaLedger: !session.needsHandoff && this.deps.config.memory.enableDeltaLedger,
+                    sessionGeneration: turnGeneration,
+                    deferLedgerCommit: true,
                     nowMs: this.now(),
+                };
+                let activeRecalled = this.deps.retriever.retrieve({
+                    ...recallBaseOptions,
+                    useDeltaLedger: useDeltaForPrimary,
                 });
+                let switchedOrRefreshed = false;
 
                 const profiles = this.deps.profiles.getProfilesForUsers(batch.scope, participantIds);
                 const handoffSummary = session.needsHandoff
@@ -427,7 +434,10 @@ export class ConversationService {
                     }
                 }
 
-                const buildUserPrompt = (extraHandoff?: string): string =>
+                const buildUserPrompt = (
+                    recalledItems: typeof activeRecalled,
+                    extraHandoff?: string,
+                ): string =>
                     this.deps.persona.buildTurnUserPrompt({
                         scope: batch.scope,
                         nowIso: new Date(nowMs).toISOString(),
@@ -441,7 +451,7 @@ export class ConversationService {
                             displayName: p.displayName,
                             summary: p.summary,
                         })),
-                        recalledMemories: recalled.map(r => ({
+                        recalledMemories: recalledItems.map(r => ({
                             id: r.memory.id,
                             tier: r.memory.tier,
                             category: r.memory.category,
@@ -471,7 +481,7 @@ export class ConversationService {
                         scopeKey: batch.scope.scopeKey,
                         providerSessionId: session.providerSessionId ?? undefined,
                         systemPrompt,
-                        userPrompt: buildUserPrompt(),
+                        userPrompt: buildUserPrompt(activeRecalled),
                         images: loadedImages.length > 0 ? loadedImages : undefined,
                         media: loadedMedia.length > 0 ? loadedMedia : undefined,
                         model: session.model ?? this.deps.providerManager.getDefaultModelFor(session.activeProvider),
@@ -480,20 +490,49 @@ export class ConversationService {
                         allowWebSearch: this.deps.config.tools.webSearch,
                     },
                     signal,
-                    onFallbackSwitch: nextProvider => ({
-                        providerSessionId: undefined,
-                        model: this.deps.providerManager.getDefaultModelFor(nextProvider),
-                        effort: this.deps.providerManager.getDefaultEffortFor(nextProvider),
-                        userPrompt: buildUserPrompt(this.buildHandoffSummary(batch.scope)),
-                    }),
+                    onFallbackSwitch: nextProvider => {
+                        switchedOrRefreshed = true;
+                        // Re-retrieve full memories (without Delta Ledger) so a fresh/fallback session has complete context
+                        activeRecalled = this.deps.retriever.retrieve({
+                            ...recallBaseOptions,
+                            useDeltaLedger: false,
+                        });
+                        return {
+                            providerSessionId: undefined,
+                            model: this.deps.providerManager.getDefaultModelFor(nextProvider),
+                            effort: this.deps.providerManager.getDefaultEffortFor(nextProvider),
+                            userPrompt: buildUserPrompt(activeRecalled, this.buildHandoffSummary(batch.scope)),
+                        };
+                    },
                 });
 
-                this.deps.sessions.updateAfterTurn({
+                // Guard against stale completion if /reset, /provider, or /memory forget advanced session generation
+                if (signal.aborted || this.stopped) {
+                    return { sentBubbles: [], silent: true };
+                }
+                const sessionUpdate = this.deps.sessions.updateAfterTurn({
                     scopeKey: batch.scope.scopeKey,
                     activeProvider: sendRes.provider,
                     providerSessionId: sendRes.providerSessionId,
                     model: sendRes.model,
+                    expectedGeneration: turnGeneration,
                 });
+                if (!sessionUpdate.updated) {
+                    this.deps.logger.info('Discarding stale turn result after concurrent session reset/switch', {
+                        scopeKey: batch.scope.scopeKey,
+                        turnGeneration,
+                    });
+                    return { sentBubbles: [], silent: true };
+                }
+
+                // Commit Delta Ledger & recall metrics ONLY AFTER provider turn succeeds and generation matches
+                if (switchedOrRefreshed) {
+                    this.deps.retriever.ledger.clearScope(batch.scope.scopeKey);
+                }
+                if (this.deps.config.memory.enableDeltaLedger) {
+                    this.deps.retriever.ledger.commit(batch.scope.scopeKey, turnGeneration, activeRecalled);
+                }
+                this.deps.memoryStore.markRecalled(activeRecalled.map(item => item.memory.id));
 
                 const formatted = formatDiscordReply(sendRes.text, {
                     maxBubbles: this.deps.config.groupChat.maxBubblesPerReply,
@@ -611,6 +650,7 @@ export class ConversationService {
                 model: this.deps.providerManager.getDefaultModelFor(defaultProvider),
                 effort: this.deps.providerManager.getDefaultEffortFor(defaultProvider),
             });
+            const turnGeneration = session.generation;
             const recent = this.deps.archive.getRecentByScope(scope.scopeKey, 10);
             if (recent.length === 0) return false;
 
@@ -622,6 +662,7 @@ export class ConversationService {
                 activeTopics: ledger.activeTopic ? [ledger.activeTopic] : [],
                 topK: 4,
                 useDeltaLedger: false,
+                deferLedgerCommit: true,
                 nowMs: this.now(),
             });
 
@@ -674,12 +715,16 @@ export class ConversationService {
                 signal,
             });
 
-            this.deps.sessions.updateAfterTurn({
+            if (signal.aborted || this.stopped) return false;
+            const sessionUpdate = this.deps.sessions.updateAfterTurn({
                 scopeKey: scope.scopeKey,
                 activeProvider: res.provider,
                 providerSessionId: res.providerSessionId,
                 model: res.model,
+                expectedGeneration: turnGeneration,
             });
+            if (!sessionUpdate.updated) return false;
+            this.deps.memoryStore.markRecalled(recalled.map(r => r.memory.id));
 
             const formatted = formatDiscordReply(res.text, { maxBubbles: 2 });
             if (formatted.silent || formatted.bubbles.length === 0) return false;

@@ -1,4 +1,5 @@
 import type { BotDatabase } from '../../shared/db/database.js';
+import type { AppLogger as Logger } from '../../shared/logging/index.js';
 import { resolveReadableScopes, type ConversationScope } from '../../shared/security/scope.js';
 import { extractTopics } from './extractor.js';
 import type { UserProfileStore } from './profiles.js';
@@ -16,6 +17,12 @@ export interface RecallOptions {
   minRelevanceScore?: number;
   sessionGeneration?: number;
   useDeltaLedger?: boolean;
+  /**
+   * When true, filters against the Delta Ledger without marking memories as injected yet.
+   * Caller must invoke `retriever.ledger.commit(...)` + `memoryStore.markRecalled(...)`
+   * ONLY AFTER the provider turn actually succeeds (prevents losing memories on failure/cancel).
+   */
+  deferLedgerCommit?: boolean;
   nowMs?: number;
 }
 
@@ -30,14 +37,14 @@ export class RecallLedger {
     scopeKey: string,
     generation: number,
     items: RetrievedMemory[],
+    options: { commit?: boolean } = {},
   ): RetrievedMemory[] {
+    const shouldCommit = options.commit !== false;
     const entry = this.injected.get(scopeKey);
     if (!entry || entry.generation !== generation) {
-      const versions = new Map<string, string>();
-      for (const item of items) {
-        versions.set(item.memory.id, item.memory.updatedAt);
+      if (shouldCommit) {
+        this.commit(scopeKey, generation, items);
       }
-      this.injected.set(scopeKey, { generation, versions });
       return items;
     }
 
@@ -46,14 +53,39 @@ export class RecallLedger {
       const seenVersion = entry.versions.get(item.memory.id);
       if (seenVersion !== item.memory.updatedAt) {
         delta.push(item);
-        entry.versions.set(item.memory.id, item.memory.updatedAt);
+        if (shouldCommit) {
+          entry.versions.set(item.memory.id, item.memory.updatedAt);
+        }
       }
     }
     return delta;
   }
 
+  public commit(scopeKey: string, generation: number, items: RetrievedMemory[]): void {
+    const existing = this.injected.get(scopeKey);
+    if (!existing || existing.generation !== generation) {
+      const versions = new Map<string, string>();
+      for (const item of items) {
+        versions.set(item.memory.id, item.memory.updatedAt);
+      }
+      this.injected.set(scopeKey, { generation, versions });
+      return;
+    }
+    for (const item of items) {
+      existing.versions.set(item.memory.id, item.memory.updatedAt);
+    }
+  }
+
   public clearScope(scopeKey: string): void {
     this.injected.delete(scopeKey);
+  }
+
+  public clearMatching(scopePrefix: string): void {
+    for (const key of this.injected.keys()) {
+      if (key === scopePrefix || key.startsWith(`${scopePrefix}:`)) {
+        this.injected.delete(key);
+      }
+    }
   }
 }
 
@@ -125,12 +157,14 @@ export class MemoryRetriever {
       minRelevanceScore: number;
       enableDeltaLedger: boolean;
     },
+    private readonly logger?: Logger,
   ) {}
 
   public retrieve(options: RecallOptions): RetrievedMemory[] {
     const allowedScopes = resolveReadableScopes(options.scope);
     const placeholders = allowedScopes.map(() => '?').join(',');
     const nowMs = options.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const topK = options.topK ?? this.defaults.topK;
     const budgetChars = options.budgetChars ?? this.defaults.budgetChars;
     const minScore = options.minRelevanceScore ?? this.defaults.minRelevanceScore;
@@ -163,8 +197,11 @@ export class MemoryRetriever {
           const normalized = 1 / (1 + Math.exp(r.rank * 0.25));
           ftsScores.set(r.memory_id, Math.max(ftsScores.get(r.memory_id) ?? 0, normalized));
         }
-      } catch {
-        // Fallback smoothly if query syntax has edge chars
+      } catch (err) {
+        this.logger?.debug('FTS5 trigram query skipped due to syntax edge case', {
+          scopeKey: options.scope.scopeKey,
+          err: err instanceof Error ? err.message : String(err),
+        });
       }
     }
 
@@ -185,8 +222,11 @@ export class MemoryRetriever {
           const normalized = 1 / (1 + Math.exp(r.rank * 0.25));
           ftsScores.set(r.memory_id, Math.max(ftsScores.get(r.memory_id) ?? 0, normalized));
         }
-      } catch {
-        // Ignore malformed FTS query
+      } catch (err) {
+        this.logger?.debug('FTS5 unicode query skipped due to syntax edge case', {
+          scopeKey: options.scope.scopeKey,
+          err: err instanceof Error ? err.message : String(err),
+        });
       }
     }
 
@@ -201,7 +241,7 @@ export class MemoryRetriever {
          ORDER BY importance DESC, updated_at DESC
          LIMIT 120`,
       )
-      .all(...allowedScopes, new Date(nowMs).toISOString()) as Array<Record<string, unknown>>;
+      .all(...allowedScopes, nowIso) as Array<Record<string, unknown>>;
 
     const byId = new Map<string, MemoryRecord>();
     for (const row of candidateRows) {
@@ -209,7 +249,7 @@ export class MemoryRetriever {
       byId.set(m.id, m);
     }
 
-    // Ensure any FTS-matched active rows outside top-120 importance are also loaded
+    // Ensure any FTS-matched active & unexpired rows outside top-120 importance are also loaded
     const missingFtsIds = [...ftsScores.keys()].filter((id) => !byId.has(id));
     if (missingFtsIds.length > 0) {
       const idPh = missingFtsIds.map(() => '?').join(',');
@@ -218,9 +258,10 @@ export class MemoryRetriever {
           `SELECT * FROM memories
            WHERE id IN (${idPh})
              AND scope_key IN (${placeholders})
-             AND status = 'active'`,
+             AND status = 'active'
+             AND (expires_at IS NULL OR expires_at > ?)`,
         )
-        .all(...missingFtsIds, ...allowedScopes) as Array<Record<string, unknown>>;
+        .all(...missingFtsIds, ...allowedScopes, nowIso) as Array<Record<string, unknown>>;
       for (const row of extraRows) {
         const m = mapMemoryRow(row);
         byId.set(m.id, m);
@@ -250,7 +291,6 @@ export class MemoryRetriever {
       const ftsScore = ftsScores.get(mem.id) ?? 0;
 
       const keyword = Math.min(1, Math.max(ftsScore, lexicalOverlap));
-      const semantic = lexicalOverlap; // Ready for future hybrid dense-vector blending
 
       const personHit =
         (mem.ownerUserId && participantSet.has(mem.ownerUserId)) ||
@@ -276,7 +316,7 @@ export class MemoryRetriever {
       // Multi-factor weighted score (normalized to ~[0, 1])
       const rawScore =
         0.30 * keyword +
-        0.18 * semantic +
+        0.18 * lexicalOverlap +
         0.16 * person +
         0.10 * topic +
         0.10 * recency +
@@ -295,7 +335,7 @@ export class MemoryRetriever {
         score: finalScore,
         breakdown: {
           keyword,
-          semantic,
+          lexicalOverlap,
           person,
           topic,
           recency,
@@ -307,29 +347,49 @@ export class MemoryRetriever {
 
     scored.sort((a, b) => b.score - a.score);
 
-    // Apply Top-K and Context Budget packing
+    // Apply Top-K and strict Context Budget packing (even the first item respects budgetChars)
     const packed: RetrievedMemory[] = [];
     let usedChars = 0;
+    const overheadPerItem = 40;
     for (const item of scored) {
       if (packed.length >= topK) break;
-      const lineLen = item.memory.content.length + 40;
-      if (packed.length > 0 && usedChars + lineLen > budgetChars) continue;
+      const lineLen = item.memory.content.length + overheadPerItem;
+      if (usedChars + lineLen > budgetChars) {
+        if (packed.length === 0) {
+          const maxContentChars = Math.max(24, budgetChars - overheadPerItem);
+          const clippedContent =
+            item.memory.content.length > maxContentChars
+              ? `${item.memory.content.slice(0, maxContentChars - 1)}…`
+              : item.memory.content;
+          packed.push({
+            ...item,
+            memory: { ...item.memory, content: clippedContent },
+          });
+          usedChars += clippedContent.length + overheadPerItem;
+        }
+        continue;
+      }
       packed.push(item);
       usedChars += lineLen;
     }
 
     // Optional delta ledger per session generation
     const useDelta = options.useDeltaLedger ?? this.defaults.enableDeltaLedger;
+    const deferCommit = Boolean(options.deferLedgerCommit);
     const finalItems =
       useDelta && options.sessionGeneration !== undefined
-        ? this.ledger.filterDelta(options.scope.scopeKey, options.sessionGeneration, packed)
+        ? this.ledger.filterDelta(options.scope.scopeKey, options.sessionGeneration, packed, {
+            commit: !deferCommit,
+          })
         : packed;
 
     // Re-sort chronologically so the model reads timeline coherently
     finalItems.sort((a, b) => a.memory.createdAt.localeCompare(b.memory.createdAt));
 
-    // Update recall stats
-    this.store.markRecalled(finalItems.map((i) => i.memory.id));
+    // Update recall stats immediately only when ledger commit is not deferred
+    if (!deferCommit) {
+      this.store.markRecalled(finalItems.map((i) => i.memory.id));
+    }
     return finalItems;
   }
 }

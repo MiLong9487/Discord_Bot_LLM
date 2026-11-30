@@ -10,9 +10,9 @@
 | --- | --- | --- | --- |
 | 作業系統 / 架構 | Linux Debian 13 (`aarch64` / ARM64) | `Linux 6.12.118+deb13-arm64` | 原生驗證 ARM64 相容性 |
 | Node.js LTS | 已安裝 | `v24.22.3` (`~/.local/bin/node`) | 內建 `node:sqlite` (`SQLite 3.54.1`) 實測原生支援 FTS5 `unicode61` 與 `trigram` |
-| Google Antigravity (`agy`) | **已安裝且已登入** | `v1.5.20` (`~/.local/bin/agy`) | 實測 `agy models`、`agy -p --output-format stream-json`、`--conversation` 恢復、以及 `--settings` 嚴格 `deny` 阻擋 Shell/讀檔皆運作正常 |
-| OpenAI Codex (`codex`) | 未安裝 | — | Provider 已依官方 CLI / `app-server` 規格實作；執行期透過 `checkAvailability()` 自動偵測，未安裝時安全標示不可用並降級 |
-| Anthropic Claude Code (`claude`) | 未安裝 | — | Provider 已依官方 CLI `stream-json` 規格實作；執行期透過 `checkAvailability()` 自動偵測，未安裝時安全標示不可用並降級 |
+| Google Antigravity (`agy`) | **已安裝且已登入** | `v1.5.20` (`~/.local/bin/agy`) | 實測 `agy models`、`agy -p --output-format stream-json`、`agy acp`、`--conversation` 恢復、以及 `--settings` 嚴格 `deny` 阻擋 Shell/讀檔皆運作正常 |
+| Anthropic Claude Code (`claude`) | **已安裝** | `v2.1.332` (`~/.local/bin/claude`) | 已實測探測 CLI 旗標與 `--tools ""` / `stream-json` 規格（尚未於正式聊天端到端耗用額度實測） |
+| OpenAI Codex (`codex`) | 未安裝（未實機驗證） | — | Provider 依官方 CLI / `app-server` 規格實作；未安裝時由 `checkAvailability()` 標記不可用並安全降級。注意：`--sandbox read-only` 僅限制寫入而非主機唯讀隔離，部署時須配合專用低權限 Unix 使用者或容器隔離敏感檔案 |
 
 ---
 
@@ -33,7 +33,8 @@
 | **一般聊天工具禁用（核心安全）** | `--sandbox read-only` + `-c approval_policy="never"` + `-c features.hooks=false` + 空隔離 `cwd` + app-server 拒絕所有 `requestApproval` RPC | `--tools ""`（清空內建工具 Schema）+ `--disallowedTools "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Task,Agent"` + `--permission-mode dontAsk` + `--disable-slash-commands` + 空 `--strict-mcp-config` + 空隔離 `cwd` | `--disable-slash-commands` + `--sandbox` + `--settings` 單次會話覆寫（`"toolPermission": "strict"`, `"allowNonWorkspaceAccess": false`, `deny: ["command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]`）+ 空隔離 `cwd` |
 | **Token / Usage 統計** | 支援（`thread/tokenUsage/updated` 或 exec usage 欄位） | 支援（`result.usage` / `total_cost_usd`） | **已實測支援**（`result.usage`: `input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_tokens`） |
 | **額度耗盡偵測** | 解析 HTTP 429 / `insufficient_quota` / `rate_limit_exceeded` / `usage limit` 錯誤事件與退出碼 | 解析 `rate_limit` / `overloaded` / `credit balance` / `quota` 錯誤事件與退出碼 | 解析 `quota` / `RESOURCE_EXHAUSTED` / `429` / `credits exhausted` / `⚠ agent executor error:` 假成功橫幅 |
-| **已知版本差異與限制** | `codex app-server` 不接受 `-p/--profile`；不同模型支援的 reasoning effort 不同 | 舊版 CLI 可能不支援 `--effort` 或 `--tools ""`；`~/.claude/settings.json` 的 `env` 會覆蓋子程序 env | `agy` v1.5.20 在 `init` 仍會列出內建工具清單，但實際呼叫時會由 `deny` 規則於執行前強制攔截（已實測驗證 `run_command` 與 `read_file` 皆被阻擋） |
+| **多模態能力** | 圖片（`localImage` 暫存檔，回合後清理）；不支援音訊／影片（自動剝離並誠實提示降級） | 圖片（`stream-json` 內嵌 base64，免暫存檔）；不支援音訊／影片（自動剝離並誠實提示降級） | 圖片（`agy acp` 內嵌 base64）；音訊／影片（`CHAT_READ_AUDIO` / `CHAT_READ_VIDEO` 預設關閉，開啟時僅限單回合 `0o700` 隔離資料夾） |
+| **已知版本差異與安全邊界** | `codex app-server` 不接受 `-p/--profile`；`read-only` sandbox 不等同主機檔案讀取隔離，務必以專用低權限 Unix 帳號或容器隔離 `.env`/SQLite | 舊版 CLI 可能不支援 `--effort` 或 `--tools ""`；`~/.claude/settings.json` 的 `env` 會覆蓋子程序 env | `agy` v1.5.20 在 `init` 仍會列出內建工具清單，但實際呼叫時會由 `deny` 規則於執行前強制攔截（已實測驗證 `run_command` 與 `read_file` 皆被阻擋） |
 
 ---
 

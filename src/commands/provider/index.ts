@@ -2,7 +2,7 @@ import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } f
 import type { ConversationService } from '../../features/chat/api.js';
 import type { MemoryRetriever } from '../../features/memory/api.js';
 import type { ProviderManager } from '../../features/providers/api.js';
-import type { SessionStore } from '../../features/sessions/api.js';
+import type { SessionCoordinator, SessionStore } from '../../features/sessions/api.js';
 import type { AppConfig, ProviderId } from '../../shared/config/schema.js';
 import type { BotDatabase } from '../../shared/db/database.js';
 import type { CommandDefinition } from '../../shared/discord/command.js';
@@ -15,6 +15,7 @@ export interface ProviderCommandContext {
     readonly db: BotDatabase;
     readonly providerManager: ProviderManager;
     readonly sessions: SessionStore;
+    readonly coordinator?: SessionCoordinator;
     readonly retriever: MemoryRetriever;
     readonly conversation: ConversationService;
     readonly now: () => number;
@@ -58,6 +59,8 @@ export function executeProviderAction(
         ctx.providerManager.setPrimaryProvider(targetProvider);
     }
 
+    // Cancel any in-flight turn on the old provider before switching so it cannot overwrite the new provider
+    ctx.coordinator?.cancelScope(scope.scopeKey);
     const handoff = ctx.conversation.buildHandoffSummary(scope);
     ctx.sessions.switchProvider(scope, targetProvider, {
         model: ctx.providerManager.getDefaultModelFor(targetProvider),

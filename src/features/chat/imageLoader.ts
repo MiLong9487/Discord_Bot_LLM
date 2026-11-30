@@ -1,6 +1,9 @@
-import { redactSecrets, type AppLogger } from '../../shared/logging/index.js';
-import { validateExternalUrl, type HostnameLookupFn } from '../../shared/security/index.js';
-import type { FetchLike } from './linkReader.js';
+import type { AppLogger } from '../../shared/logging/index.js';
+import {
+    safeHttpFetch,
+    type FetchLike,
+    type HostnameLookupFn,
+} from '../../shared/security/index.js';
 
 export type SupportedImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
 
@@ -112,48 +115,10 @@ export function detectImageMimeFromMagic(bytes: Uint8Array): SupportedImageMimeT
     return null;
 }
 
-async function readBinaryBounded(response: Response, maxBytes: number): Promise<Uint8Array | null> {
-    const contentLengthHeader = response.headers.get('content-length');
-    if (contentLengthHeader) {
-        const declared = Number.parseInt(contentLengthHeader, 10);
-        if (Number.isFinite(declared) && declared > maxBytes) {
-            await response.body?.cancel().catch(() => {});
-            return null;
-        }
-    }
-
-    if (!response.body) {
-        const buf = new Uint8Array(await response.arrayBuffer());
-        return buf.byteLength <= maxBytes ? buf : null;
-    }
-
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-
-    try {
-        while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (!value) continue;
-            total += value.byteLength;
-            if (total > maxBytes) {
-                await reader.cancel().catch(() => {});
-                return null;
-            }
-            chunks.push(value);
-        }
-    } finally {
-        reader.releaseLock();
-    }
-
-    const combined = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-        combined.set(chunk, offset);
-        offset += chunk.byteLength;
-    }
-    return combined;
+function isImageContentType(contentType: string | null): boolean {
+    if (!contentType) return true;
+    const mime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+    return mime.startsWith('image/') || mime === 'application/octet-stream';
 }
 
 async function fetchSingleDiscordImage(
@@ -170,90 +135,44 @@ async function fetchSingleDiscordImage(
         return null;
     }
 
-    const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    const maxRedirects = options.maxRedirects ?? 2;
-    const controller = new AbortController();
-    const onParentAbort = (): void => controller.abort(options.signal?.reason);
-    if (options.signal) {
-        if (options.signal.aborted) return null;
-        options.signal.addEventListener('abort', onParentAbort, { once: true });
-    }
-    const timer = setTimeout(() => controller.abort(new Error('Image fetch timeout')), options.timeoutMs);
+    const res = await safeHttpFetch(ref.url, {
+        timeoutMs: options.timeoutMs,
+        maxBytes: options.maxBytes,
+        maxRedirects: options.maxRedirects ?? 2,
+        allowedDomains: TRUSTED_DISCORD_MEDIA_DOMAINS,
+        acceptContentType: isImageContentType,
+        headers: {
+            'user-agent': 'DiscordBotLLM-ImageReader/1.0 (+read-only)',
+            accept: 'image/png, image/jpeg, image/webp, image/gif',
+        },
+        fetchImpl: options.fetchImpl,
+        lookup: options.lookup,
+        signal: options.signal,
+        onDiagnostic: (reason, safeUrl) => {
+            options.logger?.debug('Blocked or failed Discord image fetch', { reason, url: safeUrl });
+        },
+    });
 
-    try {
-        let currentUrl = ref.url;
-        let response: Response | null = null;
+    if (!res.ok || res.body.byteLength === 0) return null;
 
-        for (let hop = 0; hop <= maxRedirects; hop++) {
-            const check = await validateExternalUrl(currentUrl, {
-                allowedDomains: TRUSTED_DISCORD_MEDIA_DOMAINS,
-                lookup: options.lookup,
-            });
-            if (!check.ok) {
-                options.logger?.debug('Blocked non-Discord or unsafe image URL', {
-                    reason: check.reason,
-                    url: redactSecrets(currentUrl),
-                });
-                return null;
-            }
-
-            response = await fetchImpl(check.url.toString(), {
-                method: 'GET',
-                redirect: 'manual',
-                signal: controller.signal,
-                headers: {
-                    'user-agent': 'DiscordBotLLM-ImageReader/1.0 (+read-only)',
-                    accept: 'image/png, image/jpeg, image/webp, image/gif',
-                },
-            });
-
-            if (response.status >= 300 && response.status < 400) {
-                const location = response.headers.get('location');
-                await response.body?.cancel().catch(() => {});
-                if (!location || hop === maxRedirects) return null;
-                currentUrl = new URL(location, check.url).toString();
-                continue;
-            }
-            break;
-        }
-
-        if (!response || !response.ok) {
-            await response?.body?.cancel().catch(() => {});
-            return null;
-        }
-
-        const bytes = await readBinaryBounded(response, options.maxBytes);
-        if (!bytes || bytes.byteLength === 0) return null;
-
-        const detectedMime = detectImageMimeFromMagic(bytes);
-        if (!detectedMime) {
-            options.logger?.debug('Rejected image attachment with unrecognized magic bytes', {
-                name: ref.name,
-            });
-            return null;
-        }
-
-        return {
-            mimeType: detectedMime,
-            base64Data: Buffer.from(bytes).toString('base64'),
+    const detectedMime = detectImageMimeFromMagic(res.body);
+    if (!detectedMime) {
+        options.logger?.debug('Rejected image attachment with unrecognized magic bytes', {
             name: ref.name,
-            bytes: bytes.byteLength,
-        };
-    } catch (err) {
-        options.logger?.debug('Discord image fetch failed', {
-            name: ref.name,
-            reason: err instanceof Error ? err.message : String(err),
         });
         return null;
-    } finally {
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', onParentAbort);
     }
+
+    return {
+        mimeType: detectedMime,
+        base64Data: res.body.toString('base64'),
+        name: ref.name,
+        bytes: res.body.byteLength,
+    };
 }
 
 /**
- * Downloads and verifies up to `maxImages` Discord CDN image attachments with SSRF,
- * domain allowlist, byte-size cap, and binary magic-byte verification.
+ * Downloads and verifies up to `maxImages` Discord CDN image attachments via shared SSRF-safe transport.
  */
 export async function fetchSafeDiscordImages(
     refs: readonly ImageAttachmentRef[],
