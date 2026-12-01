@@ -1,11 +1,21 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import {
+    MemoryRetriever,
+    MemoryStore,
+    UserProfileStore,
     extractMemoryCandidates,
     hashNormalized,
     resolveMemoryTargetScope,
     resolveQueryTargetUsers,
 } from '../src/features/memory/api.js';
 import { MockProvider } from '../src/features/providers/api.js';
+import { buildCjkBigramIndexText, buildCjkBigramTokens } from '../src/shared/db/cjkBigram.js';
+import { BotDatabase } from '../src/shared/db/database.js';
+import { MIGRATION_001_INITIAL } from '../src/shared/db/migrations/001_initial.js';
 import {
     makeChannelScope,
     makeDmScope,
@@ -760,6 +770,332 @@ describe('v0.4 P0-B: Eligibility/Ranking Separation, Target Person Resolution & 
         });
         const prompt2 = mock.calls[1]!.request.userPrompt;
         expect(prompt2).not.toContain('<participant_profiles');
+
+        await h.cleanup();
+    });
+});
+
+describe('v0.4 P0-C: Native SQLite FTS5 CJK Bigram Index, Migration 006 Backfill & Bounded Recall', () => {
+    it('buildCjkBigramTokens handles 2-char CJK, Kana, Hangul, mixed Latin, and Extension-B surrogate pairs safely', () => {
+        expect(buildCjkBigramTokens('高雄拉麵')).toEqual(['高雄', '雄拉', '拉麵']);
+        expect(buildCjkBigramTokens('對花生過敏，不吃香菜')).toEqual([
+            '對花',
+            '花生',
+            '生過',
+            '過敏',
+            '不吃',
+            '吃香',
+            '香菜',
+        ]);
+        // Japanese Kana & Korean Hangul
+        expect(buildCjkBigramTokens('ラーメンが好き')).toEqual(['ラー', 'ーメ', 'メン', 'ンが', 'が好', '好き']);
+        expect(buildCjkBigramTokens('서울 라면')).toEqual(['서울', '라면']);
+        // Mixed English + 2-char CJK (Latin runs do not merge into CJK bigrams)
+        expect(buildCjkBigramIndexText('VSCode 高雄 Rust 貓')).toBe('高雄 貓');
+        // Unicode Extension-B surrogate pair (U+20000 𠀀) MUST NOT split into lone UTF-16 surrogates
+        const extTokens = buildCjkBigramTokens('測試𠀀字');
+        expect(extTokens).toEqual(['測試', '試𠀀', '𠀀字']);
+        for (const tok of extTokens) {
+            expect(Array.from(tok)).toHaveLength(2);
+            expect(tok.isWellFormed()).toBe(true);
+        }
+    });
+
+    it('Migration 006 atomically backfills active memories only and unlocks 2-char CJK recall buried past 150 higher-importance distractors', () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-p0c-mig-'));
+        const dbPath = path.join(tmpDir, 'legacy-v1-cjk.sqlite');
+        try {
+            // 1. Seed a genuine v1 database BEFORE Migration 006 existed
+            const legacy = new DatabaseSync(dbPath);
+            legacy.exec(MIGRATION_001_INITIAL.sql);
+            legacy
+                .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, ?, ?)')
+                .run('001_initial', '2026-10-01T00:00:00.000Z');
+
+            const insertMem = legacy.prepare(
+                `INSERT INTO memories (
+                    id, tier, category, content, normalized_hash,
+                    scope_key, scope_type, guild_id, channel_id, owner_user_id,
+                    related_user_ids, topics, source_message_ids, source_fingerprint,
+                    epistemic_status, status, superseded_by, fact_key,
+                    importance, confidence, recall_count, last_recalled_at,
+                    expires_at, created_at, updated_at
+                ) VALUES (?, 'semantic', 'fact', ?, ?, 'guild:g-mig', 'guild', 'g-mig', 'c-1', ?, ?, ?, '[]', NULL, 'confirmed', ?, NULL, NULL, ?, 0.9, 0, NULL, NULL, ?, ?)`,
+            );
+
+            // Insert 3 low-importance active 2-char CJK targets + 2 non-active rows that MUST NOT be backfilled
+            insertMem.run(
+                'mem-kaohsiung',
+                '搬家後目前定居高雄',
+                hashNormalized('搬家後目前定居高雄'),
+                'u-1',
+                '["u-1"]',
+                '["生活"]',
+                'active',
+                0.55,
+                '2026-10-01T01:00:00.000Z',
+                '2026-10-01T01:00:00.000Z',
+            );
+            insertMem.run(
+                'mem-ramen',
+                '宵夜最常點濃郁拉麵',
+                hashNormalized('宵夜最常點濃郁拉麵'),
+                'u-2',
+                '["u-2"]',
+                '["美食"]',
+                'active',
+                0.55,
+                '2026-10-01T01:01:00.000Z',
+                '2026-10-01T01:01:00.000Z',
+            );
+            insertMem.run(
+                'mem-peanut',
+                '對花生嚴重過敏不能碰',
+                hashNormalized('對花生嚴重過敏不能碰'),
+                'u-3',
+                '["u-3"]',
+                '["過敏"]',
+                'active',
+                0.55,
+                '2026-10-01T01:02:00.000Z',
+                '2026-10-01T01:02:00.000Z',
+            );
+            insertMem.run(
+                'mem-forgotten',
+                '這筆已經遺忘的芒果記憶不該進索引',
+                hashNormalized('這筆已經遺忘的芒果記憶不該進索引'),
+                'u-4',
+                '["u-4"]',
+                '["美食"]',
+                'forgotten',
+                0.95,
+                '2026-10-01T01:03:00.000Z',
+                '2026-10-01T01:03:00.000Z',
+            );
+            insertMem.run(
+                'mem-superseded',
+                '這筆已被取代的榴槤舊記憶不該進索引',
+                hashNormalized('這筆已被取代的榴槤舊記憶不該進索引'),
+                'u-4',
+                '["u-4"]',
+                '["美食"]',
+                'superseded',
+                0.95,
+                '2026-10-01T01:04:00.000Z',
+                '2026-10-01T01:04:00.000Z',
+            );
+
+            // Bury the 3 active targets beneath 150 higher-importance distractors (exceeding LIMIT 120)
+            for (let i = 0; i < 150; i++) {
+                const content = `日常伺服器紀錄編號${i}：今天大家在測試新版本伺服器設定與網路延遲數據`;
+                insertMem.run(
+                    `mem-dist-${i}`,
+                    content,
+                    hashNormalized(content),
+                    `u-dist-${i % 10}`,
+                    '[]',
+                    '["技術"]',
+                    'active',
+                    0.85,
+                    '2026-10-02T00:00:00.000Z',
+                    '2026-10-02T00:00:00.000Z',
+                );
+            }
+            legacy.close();
+
+            // 2. Run BotDatabase.migrate() -> upgrades v1 -> v6 & backfills memories_fts_cjk
+            const db = new BotDatabase(dbPath);
+            const applied = db.migrate();
+            expect(applied).toEqual([2, 3, 4, 5, 6]);
+            expect(db.checkFts5()).toBe(true);
+
+            // Verify only active rows were backfilled (153 active, 0 forgotten/superseded)
+            const cjkCount = db.sqlite
+                .prepare('SELECT COUNT(*) AS cnt FROM memories_fts_cjk')
+                .get() as { cnt: number };
+            expect(cjkCount.cnt).toBe(153);
+            const ghostRows = db.sqlite
+                .prepare("SELECT memory_id FROM memories_fts_cjk WHERE memory_id IN ('mem-forgotten', 'mem-superseded')")
+                .all();
+            expect(ghostRows).toHaveLength(0);
+
+            // 3. Query 2-char CJK terms via MemoryRetriever — ALL 3 buried targets MUST be recalled!
+            const profiles = new UserProfileStore(db);
+            const store = new MemoryStore(db, profiles);
+            const retriever = new MemoryRetriever(db, store, profiles, {
+                topK: 5,
+                budgetChars: 1200,
+                minRelevanceScore: 0.25,
+                enableDeltaLedger: false,
+            });
+            const scope = makeChannelScope('g-mig', 'c-1');
+
+            const rKaohsiung = retriever.retrieve({ scope, queryText: '誰住高雄？', useDeltaLedger: false });
+            expect(rKaohsiung.some((r) => r.memory.id === 'mem-kaohsiung')).toBe(true);
+
+            const rRamen = retriever.retrieve({ scope, queryText: '拉麵誰最常吃？', useDeltaLedger: false });
+            expect(rRamen.some((r) => r.memory.id === 'mem-ramen')).toBe(true);
+
+            const rPeanut = retriever.retrieve({ scope, queryText: '花生過敏是誰？', useDeltaLedger: false });
+            expect(rPeanut.some((r) => r.memory.id === 'mem-peanut')).toBe(true);
+
+            // Forgotten / superseded rows MUST NOT leak
+            const rForgotten = retriever.retrieve({ scope, queryText: '芒果 榴槤', useDeltaLedger: false });
+            expect(rForgotten).toHaveLength(0);
+
+            db.close();
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it('Keeps memories_fts_cjk, memories_fts_trigram, and memories_fts_unicode synchronized across insert, supersede, merge, invalidate, forget, and expire', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-sync', 'c-1');
+
+        const ftsRowCounts = (id: string) => ({
+            cjk: (h.runtime.db.sqlite.prepare('SELECT COUNT(*) AS c FROM memories_fts_cjk WHERE memory_id = ?').get(id) as { c: number }).c,
+            trigram: (h.runtime.db.sqlite.prepare('SELECT COUNT(*) AS c FROM memories_fts_trigram WHERE memory_id = ?').get(id) as { c: number }).c,
+            unicode: (h.runtime.db.sqlite.prepare('SELECT COUNT(*) AS c FROM memories_fts_unicode WHERE memory_id = ?').get(id) as { c: number }).c,
+        });
+
+        // 1. Insert & factKey supersede
+        const oldLoc = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '阿明目前住在台南',
+            targetScopeKey: 'guild:g-sync',
+            targetScopeType: 'guild',
+            guildId: 'g-sync',
+            ownerUserId: 'u-1',
+            relatedUserIds: ['u-1'],
+            topics: ['居住'],
+            sourceMessageIds: ['s-1'],
+            epistemicStatus: 'confirmed',
+            factKey: 'u-1:location',
+            importance: 0.8,
+            confidence: 0.9,
+        });
+        expect(ftsRowCounts(oldLoc.memory!.id)).toEqual({ cjk: 1, trigram: 1, unicode: 1 });
+
+        const newLoc = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '阿明已經搬家去台中',
+            targetScopeKey: 'guild:g-sync',
+            targetScopeType: 'guild',
+            guildId: 'g-sync',
+            ownerUserId: 'u-1',
+            relatedUserIds: ['u-1'],
+            topics: ['居住'],
+            sourceMessageIds: ['s-2'],
+            epistemicStatus: 'confirmed',
+            factKey: 'u-1:location',
+            importance: 0.85,
+            confidence: 0.9,
+        });
+        expect(ftsRowCounts(oldLoc.memory!.id)).toEqual({ cjk: 0, trigram: 0, unicode: 0 });
+        expect(ftsRowCounts(newLoc.memory!.id)).toEqual({ cjk: 1, trigram: 1, unicode: 1 });
+
+        // 2. mergeByDreaming updates keepId's bigrams and removes mergedId from all 3 FTS5 tables
+        const m1 = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '阿明喜歡吃炒飯',
+            targetScopeKey: 'guild:g-sync',
+            targetScopeType: 'guild',
+            guildId: 'g-sync',
+            ownerUserId: 'u-1',
+            relatedUserIds: ['u-1'],
+            topics: ['美食'],
+            sourceMessageIds: ['s-3'],
+            epistemicStatus: 'confirmed',
+            importance: 0.75,
+            confidence: 0.85,
+        });
+        const m2 = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '阿明也超愛吃鍋貼',
+            targetScopeKey: 'guild:g-sync',
+            targetScopeType: 'guild',
+            guildId: 'g-sync',
+            ownerUserId: 'u-1',
+            relatedUserIds: ['u-1'],
+            topics: ['美食'],
+            sourceMessageIds: ['s-4'],
+            epistemicStatus: 'confirmed',
+            importance: 0.75,
+            confidence: 0.85,
+        });
+        h.runtime.memoryStore.mergeByDreaming({
+            originScope: scope,
+            keepId: m1.memory!.id,
+            mergeIds: [m2.memory!.id],
+            mergedContent: '阿明喜歡吃炒飯和壽司',
+            batchAuthorIds: new Set(['u-1']),
+        });
+        expect(ftsRowCounts(m2.memory!.id)).toEqual({ cjk: 0, trigram: 0, unicode: 0 });
+        expect(ftsRowCounts(m1.memory!.id)).toEqual({ cjk: 1, trigram: 1, unicode: 1 });
+        const sushiHit = h.runtime.db.sqlite
+            .prepare('SELECT memory_id FROM memories_fts_cjk WHERE memories_fts_cjk MATCH \'"壽司"\'')
+            .all() as Array<{ memory_id: string }>;
+        expect(sushiHit.map((r) => r.memory_id)).toEqual([m1.memory!.id]);
+
+        // 3. invalidateByDreaming removes invalidated row from all 3 FTS5 tables
+        const replacement = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '阿明改買新機車',
+            targetScopeKey: 'guild:g-sync',
+            targetScopeType: 'guild',
+            guildId: 'g-sync',
+            ownerUserId: 'u-1',
+            relatedUserIds: ['u-1'],
+            topics: ['交通'],
+            sourceMessageIds: ['s-5'],
+            epistemicStatus: 'confirmed',
+            importance: 0.8,
+            confidence: 0.9,
+        });
+        h.runtime.memoryStore.invalidateByDreaming({
+            originScope: scope,
+            memoryIds: [newLoc.memory!.id],
+            batchAuthorIds: new Set(['u-1']),
+            addedByOwner: new Map([['u-1', [replacement.memory!.id]]]),
+        });
+        expect(ftsRowCounts(newLoc.memory!.id)).toEqual({ cjk: 0, trigram: 0, unicode: 0 });
+
+        // 4. forget removes row from all 3 FTS5 tables
+        h.runtime.memoryStore.forget({
+            viewerScope: scope,
+            actorUserId: 'u-1',
+            isAdmin: false,
+            memoryId: m1.memory!.id,
+        });
+        expect(ftsRowCounts(m1.memory!.id)).toEqual({ cjk: 0, trigram: 0, unicode: 0 });
+
+        // 5. pruneExpiredMemories removes expired row from all 3 FTS5 tables
+        const expiring = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'episodic',
+            category: 'event',
+            content: '今晚十點開團打副本',
+            targetScopeKey: scope.scopeKey,
+            targetScopeType: 'channel',
+            guildId: 'g-sync',
+            channelId: 'c-1',
+            ownerUserId: 'u-1',
+            relatedUserIds: ['u-1'],
+            topics: ['遊戲'],
+            sourceMessageIds: ['s-6'],
+            epistemicStatus: 'confirmed',
+            importance: 0.7,
+            confidence: 0.85,
+            expiresAt: '2026-01-01T00:00:00.000Z',
+        });
+        expect(ftsRowCounts(expiring.memory!.id)).toEqual({ cjk: 1, trigram: 1, unicode: 1 });
+        expect(h.runtime.memoryStore.pruneExpiredMemories('2026-06-01T00:00:00.000Z')).toBe(1);
+        expect(ftsRowCounts(expiring.memory!.id)).toEqual({ cjk: 0, trigram: 0, unicode: 0 });
 
         await h.cleanup();
     });

@@ -1,7 +1,11 @@
+import type { DatabaseSync } from 'node:sqlite';
+
 export interface Migration {
     version: number;
     name: string;
     sql: string;
+    /** Optional deterministic post-DDL backfill executed inside the exact same migration transaction. */
+    run?: (sqlite: DatabaseSync) => void;
 }
 
 export const MIGRATION_001_INITIAL: Migration = {

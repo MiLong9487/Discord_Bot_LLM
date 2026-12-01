@@ -1,3 +1,4 @@
+import { buildCjkBigramTokens } from '../../shared/db/cjkBigram.js';
 import type { BotDatabase } from '../../shared/db/database.js';
 import type { AppLogger as Logger } from '../../shared/logging/index.js';
 import { resolveReadableScopes, type ConversationScope } from '../../shared/security/scope.js';
@@ -231,45 +232,58 @@ export function extractBigramsAndTokens(text: string): Set<string> {
     out.add(m[0]);
   }
 
-  // CJK sequences -> bigrams (+ unigrams for short <=2 char sequences)
-  for (const m of lower.matchAll(/[\u4e00-\u9fff]+/g)) {
-    const seg = m[0];
-    if (seg.length <= 2) {
-      out.add(seg);
-      for (const ch of seg) out.add(ch);
-    } else {
-      for (let i = 0; i < seg.length - 1; i++) {
-        out.add(seg.slice(i, i + 2));
-      }
+  // Unicode-safe CJK / Kana / Hangul bigrams (+ single-char unigrams for <=2 char runs)
+  for (const token of buildCjkBigramTokens(lower)) {
+    out.add(token);
+  }
+  for (const m of lower.matchAll(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\u{20000}-\u{2ebef}]{1,2}/gu)) {
+    for (const ch of Array.from(m[0])) {
+      out.add(ch);
     }
   }
   return out;
 }
 
-function buildFtsQueries(queryText: string): { trigramTerms: string[]; unicodeTerms: string[] } {
+function buildFtsQueries(queryText: string): {
+  trigramTerms: string[];
+  unicodeTerms: string[];
+  cjkBigramTerms: string[];
+} {
   const trigramTerms: string[] = [];
   const unicodeTerms: string[] = [];
 
-  for (const m of queryText.matchAll(/[\u4e00-\u9fff]{3,}/g)) {
-    const seg = m[0];
-    // Slide 3-char windows up to 8 terms so compound Chinese sentences match sub-concepts
-    if (seg.length <= 6) {
-      trigramTerms.push(seg);
+  for (const m of queryText.matchAll(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\u{20000}-\u{2ebef}]{3,}/gu)) {
+    const chars = Array.from(m[0]);
+    if (chars.length <= 6) {
+      trigramTerms.push(m[0]);
     }
-    for (let i = 0; i <= seg.length - 3 && trigramTerms.length < 10; i += 2) {
-      trigramTerms.push(seg.slice(i, i + 3));
+    // Step by 1 (not 2) so adjacent 3-char sub-concepts are never skipped; strictly bounded at 16 terms
+    for (let i = 0; i <= chars.length - 3 && trigramTerms.length < 16; i += 1) {
+      trigramTerms.push(chars.slice(i, i + 3).join(''));
     }
   }
 
-  for (const m of queryText.toLowerCase().matchAll(/[a-z0-9_]{2,}|[\u4e00-\u9fff]{1,4}/g)) {
+  for (const m of queryText.toLowerCase().matchAll(/[a-z0-9_]{2,}/g)) {
+    if (FUNCTIONAL_STOP_TOKENS.has(m[0])) continue;
     if (unicodeTerms.length < 12) {
       unicodeTerms.push(m[0]);
     }
   }
+  if (unicodeTerms.length < 12) {
+    for (const m of queryText.toLowerCase().matchAll(/[\u4e00-\u9fff]{1,4}/g)) {
+      if (unicodeTerms.length >= 12) break;
+      unicodeTerms.push(m[0]);
+    }
+  }
+
+  const rawBigrams = buildCjkBigramTokens(queryText);
+  const filteredBigrams = rawBigrams.filter((t) => !FUNCTIONAL_STOP_TOKENS.has(t));
+  const cjkBigramTerms = (filteredBigrams.length > 0 ? filteredBigrams : rawBigrams).slice(0, 16);
 
   return {
     trigramTerms: [...new Set(trigramTerms)],
     unicodeTerms: [...new Set(unicodeTerms)],
+    cjkBigramTerms: [...new Set(cjkBigramTerms)],
   };
 }
 
@@ -342,7 +356,7 @@ export class MemoryRetriever {
 
     // Step 1: Collect candidate IDs + FTS5 BM25 scores strictly within allowedScopes
     const ftsScores = new Map<string, number>();
-    const { trigramTerms, unicodeTerms } = buildFtsQueries(contentOnlyQuery);
+    const { trigramTerms, unicodeTerms, cjkBigramTerms } = buildFtsQueries(contentOnlyQuery);
 
     if (trigramTerms.length > 0) {
       const ftsMatch = trigramTerms.map(escapeFtsPhrase).join(' OR ');
@@ -364,6 +378,31 @@ export class MemoryRetriever {
         }
       } catch (err) {
         this.logger?.debug('FTS5 trigram query skipped due to syntax edge case', {
+          scopeKey: options.scope.scopeKey,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (cjkBigramTerms.length > 0) {
+      const ftsMatch = cjkBigramTerms.map(escapeFtsPhrase).join(' OR ');
+      try {
+        const rows = this.db.sqlite
+          .prepare(
+            `SELECT memory_id, bm25(memories_fts_cjk) AS rank
+             FROM memories_fts_cjk
+             WHERE memories_fts_cjk MATCH ?
+               AND scope_key IN (${placeholders})
+             ORDER BY rank ASC
+             LIMIT 50`,
+          )
+          .all(ftsMatch, ...allowedScopes) as Array<{ memory_id: string; rank: number }>;
+        for (const r of rows) {
+          const normalized = 1 / (1 + Math.exp(r.rank * 0.25));
+          ftsScores.set(r.memory_id, Math.max(ftsScores.get(r.memory_id) ?? 0, normalized));
+        }
+      } catch (err) {
+        this.logger?.debug('FTS5 cjk bigram query skipped due to syntax edge case', {
           scopeKey: options.scope.scopeKey,
           err: err instanceof Error ? err.message : String(err),
         });
@@ -395,8 +434,10 @@ export class MemoryRetriever {
       }
     }
 
-    // Step 2: Load candidate rows strictly constrained by allowedScopes & active status
-    // Include FTS matches + recent high-importance/person memories within scope (capped at 120)
+    // Step 2: Load bounded candidates strictly constrained by allowedScopes & active status:
+    // (a) Recent/important baseline window (bounded LIMIT 120, NOT inflated)
+    // (b) Bounded index scan for explicitly queried target users via `idx_memories_owner` (LIMIT 40)
+    // (c) Any FTS-matched active & unexpired rows outside (a)+(b)
     const candidateRows = this.db.sqlite
       .prepare(
         `SELECT * FROM memories
@@ -412,6 +453,45 @@ export class MemoryRetriever {
     for (const row of candidateRows) {
       const m = mapMemoryRow(row);
       byId.set(m.id, m);
+    }
+
+    const queriedOwnerIds = Array.from(new Set([...targetSet, ...ambiguousSet])).slice(0, 4);
+    if (queriedOwnerIds.length > 0) {
+      // Bounded per-target-user tiered index scan via `idx_memories_owner`:
+      // durable `semantic` facts are fetched separately from `episodic` logs so high-volume
+      // episodic chatter (1K–10K rows) can never evict a user's core semantic facts.
+      const semanticStmt = this.db.sqlite.prepare(
+        `SELECT * FROM memories
+         WHERE owner_user_id = ?
+           AND scope_key IN (${placeholders})
+           AND status = 'active'
+           AND tier = 'semantic'
+           AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY importance DESC, updated_at DESC
+         LIMIT 25`,
+      );
+      const episodicStmt = this.db.sqlite.prepare(
+        `SELECT * FROM memories
+         WHERE owner_user_id = ?
+           AND scope_key IN (${placeholders})
+           AND status = 'active'
+           AND tier != 'semantic'
+           AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY updated_at DESC
+         LIMIT 15`,
+      );
+      for (const ownerId of queriedOwnerIds) {
+        const semRows = semanticStmt.all(ownerId, ...allowedScopes, nowIso) as Array<Record<string, unknown>>;
+        for (const row of semRows) {
+          const m = mapMemoryRow(row);
+          byId.set(m.id, m);
+        }
+        const epiRows = episodicStmt.all(ownerId, ...allowedScopes, nowIso) as Array<Record<string, unknown>>;
+        for (const row of epiRows) {
+          const m = mapMemoryRow(row);
+          byId.set(m.id, m);
+        }
+      }
     }
 
     // Ensure any FTS-matched active & unexpired rows outside top-120 importance are also loaded
@@ -505,7 +585,9 @@ export class MemoryRetriever {
           : targetSet.size === 0 && askerHit
             ? 0.25
             : 0.0;
-      const topic = topicHit || attributeHit ? 1.0 : 0.0;
+      const topic = attributeHit ? 1.0 : topicHit ? 0.6 : 0.0;
+      const zeroLexSummaryPenalty =
+        mem.tier === 'episodic' && mem.category === 'summary' && keyword === 0 ? 0.85 : 1.0;
 
       const ageDays = Math.max(0, (nowMs - Date.parse(mem.updatedAt)) / 86_400_000);
       const recency =
@@ -533,7 +615,7 @@ export class MemoryRetriever {
         0.05 * mem.confidence +
         (mem.epistemicStatus === 'explicit' ? 0.02 : 0.0);
 
-      const finalScore = rawScore * epistemicPenalty * personMismatchPenalty;
+      const finalScore = rawScore * epistemicPenalty * personMismatchPenalty * zeroLexSummaryPenalty;
 
       if (finalScore < minScore) continue;
 

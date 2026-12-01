@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { buildCjkBigramIndexText } from '../../shared/db/cjkBigram.js';
 import type { BotDatabase } from '../../shared/db/database.js';
 import type { AppLogger as Logger } from '../../shared/logging/index.js';
 import {
@@ -946,11 +947,18 @@ export class MemoryStore {
     this.db.sqlite
       .prepare('INSERT INTO memories_fts_unicode (memory_id, scope_key, content, topics) VALUES (?, ?, ?, ?)')
       .run(memoryId, scopeKey, content, topicsStr);
+    const cjkBigrams = buildCjkBigramIndexText(`${content} ${topicsStr}`);
+    if (cjkBigrams.length > 0) {
+      this.db.sqlite
+        .prepare('INSERT INTO memories_fts_cjk (memory_id, scope_key, bigrams) VALUES (?, ?, ?)')
+        .run(memoryId, scopeKey, cjkBigrams);
+    }
   }
 
   private deleteFts(memoryId: string): void {
     this.db.sqlite.prepare('DELETE FROM memories_fts_trigram WHERE memory_id = ?').run(memoryId);
     this.db.sqlite.prepare('DELETE FROM memories_fts_unicode WHERE memory_id = ?').run(memoryId);
+    this.db.sqlite.prepare('DELETE FROM memories_fts_cjk WHERE memory_id = ?').run(memoryId);
   }
 
   private getEventById(id: string): MemoryEventRecord | null {

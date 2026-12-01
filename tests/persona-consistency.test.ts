@@ -437,8 +437,8 @@ describe('Generic Persona Consistency, Resume Injection, Versioning & User Confi
             });
             await runtime.start();
 
-            // Verify legacy DB migrated cleanly to v5 and original persona loaded
-            expect(runtime.db.getAppliedMigrationVersions()).toEqual([1, 2, 3, 4, 5]);
+            // Verify legacy DB migrated cleanly to v6 and original persona loaded
+            expect(runtime.db.getAppliedMigrationVersions()).toEqual([1, 2, 3, 4, 5, 6]);
             expect(runtime.persona.getSnapshot().identity).toContain('CustomBot');
 
             // Legacy session (persona_revision = '') automatically refreshes on first turn with new Consistency Policy!

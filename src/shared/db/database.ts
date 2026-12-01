@@ -6,6 +6,7 @@ import { MIGRATION_002_MULTI_BACKEND_OWNERSHIP } from './migrations/002_multi_ba
 import { MIGRATION_003_COMMAND_OWNERSHIP_APP_ID } from './migrations/003_command_ownership_app_id.js';
 import { MIGRATION_004_MESSAGE_REPLY_SOURCES } from './migrations/004_message_reply_sources.js';
 import { MIGRATION_005_SESSION_PERSONA_REVISION } from './migrations/005_session_persona_revision.js';
+import { MIGRATION_006_FTS_CJK_BIGRAM } from './migrations/006_fts_cjk_bigram.js';
 
 export const ALL_MIGRATIONS: readonly Migration[] = [
     MIGRATION_001_INITIAL,
@@ -13,6 +14,7 @@ export const ALL_MIGRATIONS: readonly Migration[] = [
     MIGRATION_003_COMMAND_OWNERSHIP_APP_ID,
     MIGRATION_004_MESSAGE_REPLY_SOURCES,
     MIGRATION_005_SESSION_PERSONA_REVISION,
+    MIGRATION_006_FTS_CJK_BIGRAM,
 ];
 
 export class BotDatabase {
@@ -59,6 +61,7 @@ export class BotDatabase {
             if (appliedSet.has(migration.version)) continue;
             this.transaction(() => {
                 this.sqlite.exec(migration.sql);
+                migration.run?.(this.sqlite);
                 this.sqlite
                     .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
                     .run(migration.version, migration.name, new Date().toISOString());
@@ -118,10 +121,12 @@ export class BotDatabase {
 
     public checkFts5(): boolean {
         try {
-            const row = this.sqlite
-                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='memories_fts_trigram'")
-                .get() as { name?: string } | undefined;
-            return Boolean(row?.name);
+            const rows = this.sqlite
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memories_fts_trigram', 'memories_fts_unicode', 'memories_fts_cjk')",
+                )
+                .all() as Array<{ name: string }>;
+            return rows.length === 3;
         } catch {
             return false;
         }
