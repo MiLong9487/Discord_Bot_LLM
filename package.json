@@ -17,6 +17,8 @@
     "check:production": "npm run build && node scripts/check-production.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench:memory": "tsx benchmarks/memory/runOffline.ts",
+    "bench:memory:live": "tsx benchmarks/memory/runLive.ts",
     "migrate": "tsx src/shared/db/cliMigrate.ts"
   },
   "dependencies": {
