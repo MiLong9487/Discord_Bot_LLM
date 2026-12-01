@@ -252,6 +252,7 @@ export class ProviderManager {
         this.logger.warn('Provider attempt failed; evaluating fallback', {
           provider: candidateId,
           code: pErr.code,
+          reason: pErr.message,
           remainingCandidates: candidates.length - i - 1,
         });
       }
@@ -336,7 +337,7 @@ export class ProviderManager {
         reason: err.code.toLowerCase(),
         consecutiveErrors,
       });
-    } else if (err.code === 'RATE_LIMITED' || consecutiveErrors >= 3) {
+    } else if (err.code === 'RATE_LIMITED' || err.code === 'INVALID_MODEL' || consecutiveErrors >= 3) {
       this.cooldowns.set(id, {
         untilMs: this.now() + this.config.providers.errorCooldownMs,
         reason: err.code.toLowerCase(),

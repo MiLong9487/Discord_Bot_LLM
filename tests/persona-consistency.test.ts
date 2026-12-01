@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { createAppRuntime } from '../src/app/runtime.js';
 import { executePersonaAction } from '../src/commands/persona/index.js';
-import { PersonaManager } from '../src/features/persona/api.js';
+import { computePersonaRevision, PersonaManager } from '../src/features/persona/api.js';
 import { buildCombinedPrompt, MockProvider, ProviderError } from '../src/features/providers/api.js';
 import { loadConfig } from '../src/shared/config/index.js';
 import { BotDatabase } from '../src/shared/db/database.js';
@@ -118,6 +118,13 @@ describe('Generic Persona Consistency, Resume Injection, Versioning & User Confi
 
             // All 6 distinct personas produce 6 distinct content revisions
             expect(revisions.size).toBe(SYNTHETIC_PERSONAS.length);
+
+            // Framework policy revision sensitivity: same user docs + different policy fingerprint => different revision!
+            const revPolicyA = computePersonaRevision('id', 'soul', 'behavior', 'policy-v1');
+            const revPolicyB = computePersonaRevision('id', 'soul', 'behavior', 'policy-v2');
+            expect(revPolicyA).toMatch(/^[a-f0-9]{16}$/);
+            expect(revPolicyB).toMatch(/^[a-f0-9]{16}$/);
+            expect(revPolicyA).not.toBe(revPolicyB);
         } finally {
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }

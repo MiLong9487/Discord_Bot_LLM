@@ -149,7 +149,14 @@ export class CodexProvider implements AgentProvider {
     try {
       return await this.sendViaAppServer(request, callbacks, signal);
     } catch (err) {
-      if (err instanceof ProviderError && (err.code === 'UNAVAILABLE' || err.code === 'QUOTA_EXHAUSTED' || err.code === 'AUTH_ERROR' || err.code === 'CANCELLED')) {
+      if (
+        err instanceof ProviderError &&
+        (err.code === 'UNAVAILABLE' ||
+          err.code === 'INVALID_MODEL' ||
+          err.code === 'QUOTA_EXHAUSTED' ||
+          err.code === 'AUTH_ERROR' ||
+          err.code === 'CANCELLED')
+      ) {
         throw err;
       }
       this.logger.warn('codex app-server failed; falling back to codex exec', { err });
@@ -306,14 +313,11 @@ export class CodexProvider implements AgentProvider {
         threadId = started.thread?.id ?? started.threadId ?? '';
       }
 
-      const promptText = buildCombinedPrompt(
-        request.systemPrompt,
-        request.userPrompt,
-        resumed,
-        request.resumeSystemPrompt,
-      );
+      // `developerInstructions` is already delivered natively as developer-role instructions on
+      // `thread/start` and `thread/resume`; send ONLY `userPrompt` in `turn/start.input` so we
+      // never duplicate the full persona text into user-turn history.
       const turnInput: Array<Record<string, unknown>> = [
-        { type: 'text', text: promptText, text_elements: [] },
+        { type: 'text', text: request.userPrompt, text_elements: [] },
         ...tempImages.paths.map((imgPath) => ({ type: 'localImage', path: imgPath })),
       ];
       const turnStarted = (await client.request(

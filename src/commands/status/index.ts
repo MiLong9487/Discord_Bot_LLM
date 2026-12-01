@@ -28,9 +28,17 @@ export function executeStatusAction(ctx: StatusCommandContext, scope: Conversati
     const undreamed = ctx.archive.countUndreamedByScope(scope.scopeKey);
     const providers = ctx.providerManager.getStatusSnapshot();
 
+    const primaryProvider = ctx.providerManager.getPrimaryProviderId();
+    const effectiveProvider = session?.activeProvider ?? primaryProvider;
+    const effectiveModel =
+        session?.model ?? ctx.providerManager.getDefaultModelFor(effectiveProvider) ?? 'default';
+    const fallbackTag = session && session.activeProvider !== primaryProvider ? '（Fallback 中）' : '';
+    const revPart = session?.personaRevision ? ` | 人格版本：\`${session.personaRevision}\`` : '';
+
     const lines = [
         `**系統狀態**（已運行 ${uptimeSec}s）`,
-        `- 主 Provider：\`${ctx.providerManager.getPrimaryProviderId()}\`（Fallback：\`${ctx.config.providers.fallbackOrder.join(' -> ')}\`）`,
+        `- 主 Provider：\`${primaryProvider}\`（Fallback：\`${ctx.config.providers.fallbackOrder.join(' -> ')}\`）`,
+        `- 本 Scope 實際後端：\`${effectiveProvider}\` / \`${effectiveModel}\`${fallbackTag}${revPart}`,
         `- 本 Scope：\`${scope.scopeKey}\` | Session 世代：${session?.generation ?? 0} | 回合數：${session?.turnCount ?? 0}`,
         `- 可見長期記憶：${visibleMemories.length} 筆 | 待背景整理訊息：${undreamed} 條 | AI 訊息所有權紀錄：${ctx.outboundMessages.count()} 筆`,
         `- SQLite FTS5：${ctx.db.checkFts5() ? '✅ 啟用（trigram + unicode61）' : '❌ 異常'}`,

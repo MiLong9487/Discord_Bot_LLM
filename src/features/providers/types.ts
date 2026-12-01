@@ -6,6 +6,7 @@ export type ProviderErrorCode =
   | 'QUOTA_EXHAUSTED'
   | 'RATE_LIMITED'
   | 'UNAVAILABLE'
+  | 'INVALID_MODEL'
   | 'AUTH_ERROR'
   | 'TIMEOUT'
   | 'CANCELLED'
@@ -198,6 +199,17 @@ export function classifyProviderError(
     lower.includes('-32002')
   ) {
     return new ProviderError(provider, 'SESSION_EXPIRED', `${provider} session expired or not found`, true);
+  }
+
+  if (
+    lower.includes('invalid model selection') ||
+    lower.includes('not recognized as a known model') ||
+    lower.includes('model_not_found') ||
+    lower.includes('model not found') ||
+    lower.includes('unknown model') ||
+    lower.includes('unsupported model')
+  ) {
+    return new ProviderError(provider, 'INVALID_MODEL', `${provider} invalid or unavailable model`, false);
   }
 
   if (

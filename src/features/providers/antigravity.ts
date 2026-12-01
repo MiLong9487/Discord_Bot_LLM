@@ -129,6 +129,7 @@ export function buildAcpPromptBlocks(
 const AGY_CHAT_DENY_SETTINGS = buildAgySettingsForTurn(false);
 
 const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*(.+)$/i;
+const MODELS_CACHE_TTL_MS = 10 * 60_000;
 
 export class AntigravityProvider implements AgentProvider {
   public readonly id = 'antigravity' as const;
@@ -145,6 +146,7 @@ export class AntigravityProvider implements AgentProvider {
 
   private readonly sandboxCwd: string;
   private cachedModels: ModelInfo[] = [];
+  private cachedModelsAtMs = 0;
 
   constructor(
     private readonly config: AppConfig,
@@ -170,7 +172,9 @@ export class AntigravityProvider implements AgentProvider {
   }
 
   public async listModels(): Promise<ModelInfo[]> {
-    if (this.cachedModels.length > 0) return this.cachedModels;
+    if (this.cachedModels.length > 0 && Date.now() - this.cachedModelsAtMs < MODELS_CACHE_TTL_MS) {
+      return this.cachedModels;
+    }
     try {
       const env = buildSanitizedAgentEnv({
         provider: 'antigravity',
@@ -204,17 +208,21 @@ export class AntigravityProvider implements AgentProvider {
         }
         if (models.length > 0) {
           this.cachedModels = models;
+          this.cachedModelsAtMs = Date.now();
           return models;
         }
       }
     } catch (err) {
-      this.logger.warn('Failed to list Antigravity models; falling back to defaults', { err });
+      this.logger.warn('Failed to list Antigravity models; falling back to configured default', { err });
     }
 
+    if (!this.config.providers.antigravity.defaultModel) {
+      return [];
+    }
     return [
       {
-        id: this.config.providers.antigravity.defaultModel || 'gemini-3.8-flash-medium',
-        label: 'Default Antigravity Model',
+        id: this.config.providers.antigravity.defaultModel,
+        label: 'Configured Antigravity Model',
         supportedEfforts: this.capabilities.supportedEfforts,
         isDefault: true,
       },
@@ -310,6 +318,7 @@ export class AntigravityProvider implements AgentProvider {
     let streamedText = '';
     let finalResponse = '';
     let finalStatus = '';
+    let finalError = '';
     let usage: UsageStats | undefined;
 
     const result = await runStreamingProcess({
@@ -357,6 +366,9 @@ export class AntigravityProvider implements AgentProvider {
           if (typeof resObj.response === 'string') {
             finalResponse = resObj.response;
           }
+          if (typeof resObj.error === 'string') {
+            finalError = resObj.error;
+          }
           if (resObj.usage && typeof resObj.usage === 'object') {
             const u = resObj.usage as Record<string, unknown>;
             usage = {
@@ -377,9 +389,14 @@ export class AntigravityProvider implements AgentProvider {
       throw classifyProviderError(this.id, bannerMatch[1] ?? text, result.exitCode);
     }
 
-    if (result.exitCode !== 0 || (finalStatus && finalStatus !== 'SUCCESS')) {
-      const diagnostic = `${result.stderr}\n${text}`.trim();
-      throw classifyProviderError(this.id, diagnostic, result.exitCode);
+    if (result.exitCode !== 0 || (finalStatus && finalStatus !== 'SUCCESS') || finalError) {
+      const diagnostic = [finalError, result.stderr, text].filter(Boolean).join('\n').trim();
+      const classified = classifyProviderError(this.id, diagnostic, result.exitCode);
+      if (classified.code === 'INVALID_MODEL') {
+        this.cachedModels = [];
+        this.cachedModelsAtMs = 0;
+      }
+      throw classified;
     }
 
     return {
@@ -564,7 +581,15 @@ export class AntigravityProvider implements AgentProvider {
       };
     } catch (err) {
       if (err instanceof ProviderError) throw err;
-      throw classifyProviderError(this.id, `${err instanceof Error ? err.message : String(err)}\n${client.getStderrTail()}`);
+      const classified = classifyProviderError(
+        this.id,
+        `${err instanceof Error ? err.message : String(err)}\n${client.getStderrTail()}`,
+      );
+      if (classified.code === 'INVALID_MODEL') {
+        this.cachedModels = [];
+        this.cachedModelsAtMs = 0;
+      }
+      throw classified;
     } finally {
       signal?.removeEventListener('abort', onAbort);
       await client.close();
@@ -574,6 +599,7 @@ export class AntigravityProvider implements AgentProvider {
 
   public async dispose(): Promise<void> {
     this.cachedModels = [];
+    this.cachedModelsAtMs = 0;
   }
 }
 
