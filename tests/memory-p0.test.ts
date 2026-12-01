@@ -14,7 +14,7 @@ import {
 } from '../src/features/memory/api.js';
 import { MockProvider } from '../src/features/providers/api.js';
 import { buildCjkBigramIndexText, buildCjkBigramTokens } from '../src/shared/db/cjkBigram.js';
-import { BotDatabase } from '../src/shared/db/database.js';
+import { ALL_MIGRATIONS, BotDatabase } from '../src/shared/db/database.js';
 import { MIGRATION_001_INITIAL } from '../src/shared/db/migrations/001_initial.js';
 import {
     makeChannelScope,
@@ -1042,17 +1042,17 @@ describe('v0.4 P0-C: Native SQLite FTS5 CJK Bigram Index, Migration 006 Backfill
             .all() as Array<{ memory_id: string }>;
         expect(sushiHit.map((r) => r.memory_id)).toEqual([m1.memory!.id]);
 
-        // 3. invalidateByDreaming removes invalidated row from all 3 FTS5 tables
+        // 3. invalidateByDreaming removes invalidated row from all 3 FTS5 tables (requires verified same-family replacement)
         const replacement = h.runtime.memoryStore.ingestCandidate(scope, {
             tier: 'semantic',
             category: 'fact',
-            content: '阿明改買新機車',
+            content: '阿明已經搬家改定居新竹',
             targetScopeKey: 'guild:g-sync',
             targetScopeType: 'guild',
             guildId: 'g-sync',
             ownerUserId: 'u-1',
             relatedUserIds: ['u-1'],
-            topics: ['交通'],
+            topics: ['居住'],
             sourceMessageIds: ['s-5'],
             epistemicStatus: 'confirmed',
             importance: 0.8,
@@ -1292,5 +1292,512 @@ describe('v0.4 P0-D: Delta Ledger Ordering Fix (Filter Before Top-K/Budget, Comm
         expect(afterReset).toHaveLength(3);
 
         await h.cleanup();
+    });
+});
+
+describe('v0.4 P0 Final Acceptance Guards: Dreaming Replacement Evidence, Profile Lineage, ChannelBound & v5->v6 Backup/Restore', () => {
+    it('Rejects Dreaming invalidateIds when batch only adds unrelated facts (e.g. gaming preference vs allergy/occupation/location) and blocks unrelated merges', async () => {
+        let proposalPayload = '';
+        const llm = new MockProvider({
+            id: 'antigravity',
+            responder: () => proposalPayload,
+        });
+        const h = createTestHarness({
+            providers: [llm],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            useLlmDreaming: true,
+        });
+
+        const scope = makeChannelScope('g-acc1', 'c-1');
+        const allergy = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: 'Alice：對花生嚴重過敏，絕對不能碰',
+            targetScopeKey: 'guild:g-acc1',
+            targetScopeType: 'guild',
+            guildId: 'g-acc1',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['過敏'],
+            sourceMessageIds: ['m-old-1'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-alice:allergy:peanut',
+            importance: 0.92,
+            confidence: 0.95,
+        }).memory!;
+        const occupation = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: 'Alice：目前擔任後端工程師',
+            targetScopeKey: 'guild:g-acc1',
+            targetScopeType: 'guild',
+            guildId: 'g-acc1',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['技術與工作'],
+            sourceMessageIds: ['m-old-2'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-alice:occupation',
+            importance: 0.85,
+            confidence: 0.9,
+        }).memory!;
+        const location = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: 'Alice：目前住在桃園中壢',
+            targetScopeKey: 'guild:g-acc1',
+            targetScopeType: 'guild',
+            guildId: 'g-acc1',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['location'],
+            sourceMessageIds: ['m-old-3'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-alice:location',
+            importance: 0.82,
+            confidence: 0.9,
+        }).memory!;
+        const therapy = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: 'Alice：每週四要去復健診所做物理治療',
+            targetScopeKey: 'guild:g-acc1',
+            targetScopeType: 'guild',
+            guildId: 'g-acc1',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['健康'],
+            sourceMessageIds: ['m-old-4'],
+            epistemicStatus: 'confirmed',
+            importance: 0.8,
+            confidence: 0.88,
+        }).memory!;
+        const novel = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: 'Alice：平常喜歡閱讀硬科幻長篇小說',
+            targetScopeKey: 'guild:g-acc1',
+            targetScopeType: 'guild',
+            guildId: 'g-acc1',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['閱讀'],
+            sourceMessageIds: ['m-old-5'],
+            epistemicStatus: 'confirmed',
+            importance: 0.72,
+            confidence: 0.85,
+        }).memory!;
+
+        // Batch: Alice adds a gaming preference (even with update wording "改玩") + genuinely ends physical therapy
+        h.runtime.archive.append({
+            discordMessageId: 'm-batch-1',
+            scope,
+            authorId: 'u-alice',
+            authorName: 'Alice',
+            role: 'user',
+            content: '我現在改玩薩爾達傳說了，另外復健診所物理治療已經康復結案不再去了',
+            createdAt: '2026-10-10T10:00:00.000Z',
+        });
+
+        proposalPayload = JSON.stringify({
+            memoriesToAdd: [
+                {
+                    tier: 'semantic',
+                    category: 'preference',
+                    content: 'Alice：現在改玩薩爾達傳說遊戲',
+                    ownerUserId: 'u-alice',
+                    relatedUserIds: ['u-alice'],
+                    topics: ['遊戲'],
+                    sourceMessageIds: ['m-batch-1'],
+                    factKey: 'user:u-alice:pref:game',
+                    epistemicStatus: 'confirmed',
+                    importance: 0.78,
+                    confidence: 0.9,
+                },
+                {
+                    tier: 'semantic',
+                    category: 'fact',
+                    content: 'Alice：復健診所物理治療已經康復結案不再去了',
+                    ownerUserId: 'u-alice',
+                    relatedUserIds: ['u-alice'],
+                    topics: ['健康'],
+                    sourceMessageIds: ['m-batch-1'],
+                    epistemicStatus: 'confirmed',
+                    importance: 0.82,
+                    confidence: 0.92,
+                },
+            ],
+            profileUpdates: [],
+            merges: [
+                // Unrelated merge attempt: allergy + occupation MUST be rejected!
+                {
+                    keepId: allergy.id,
+                    mergeIds: [occupation.id, novel.id],
+                    mergedContent: 'Alice 對花生過敏且是後端工程師又愛看小說',
+                },
+            ],
+            // Over-broad hallucinated invalidateIds: allergy, occupation, location, novel MUST stay active;
+            // ONLY therapy has verifiable update + topical/entity replacement evidence!
+            invalidateIds: [allergy.id, occupation.id, location.id, novel.id, therapy.id],
+        });
+
+        const report = await h.runtime.dreaming.consolidateScope(scope, 'manual');
+        expect(report.status).toBe('completed');
+        expect(report.memoriesMerged).toBe(0);
+        expect(report.memoriesSuperseded).toBe(1);
+
+        // Unrelated core memories MUST remain 100% ACTIVE!
+        expect(h.runtime.memoryStore.getById(allergy.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(occupation.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(location.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(novel.id)?.status).toBe('active');
+        // Verified replacement superseded ONLY therapy, linked to the exact therapy-update memory!
+        const updatedTherapy = h.runtime.memoryStore.getById(therapy.id)!;
+        expect(updatedTherapy.status).toBe('superseded');
+        const supersedingRec = h.runtime.memoryStore.getById(updatedTherapy.supersededBy!)!;
+        expect(supersedingRec.content).toContain('物理治療');
+
+        // Direct mergeByDreaming guard: allergy + game preference MUST be rejected!
+        const gameMem = h.runtime.memoryStore
+            .listVisible(scope, { ownerUserId: 'u-alice' })
+            .find((m) => m.content.includes('薩爾達'))!;
+        const unrelatedMerge = h.runtime.memoryStore.mergeByDreaming({
+            originScope: scope,
+            keepId: allergy.id,
+            mergeIds: [gameMem.id],
+            mergedContent: 'Alice 花生過敏且玩薩爾達',
+            batchAuthorIds: new Set(['u-alice']),
+        });
+        expect(unrelatedMerge.mergedCount).toBe(0);
+        expect(h.runtime.memoryStore.getById(gameMem.id)?.status).toBe('active');
+
+        await h.cleanup();
+    });
+
+    it('Defers ungrounded Dreaming profileUpdates instead of falling back to unrelated semantic memories, and links deduped true sources cleanly for forget cascade', async () => {
+        let proposalPayload = '';
+        const llm = new MockProvider({
+            id: 'antigravity',
+            responder: () => proposalPayload,
+        });
+        const h = createTestHarness({
+            providers: [llm],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            useLlmDreaming: true,
+        });
+
+        const scope = makeChannelScope('g-acc2', 'c-1');
+
+        // 1. Seed Alice's existing verified location memory + profile fact
+        const origLoc = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: 'Alice：目前定居台南安平',
+            targetScopeKey: 'guild:g-acc2',
+            targetScopeType: 'guild',
+            guildId: 'g-acc2',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['location'],
+            sourceMessageIds: ['m-loc-1'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-alice:location',
+            profileSlot: { userId: 'u-alice', displayName: 'Alice', slotKey: 'location', value: '台南安平' },
+            importance: 0.85,
+            confidence: 0.9,
+        }).memory!;
+
+        // 2. Batch 1: Dreaming adds ONLY a badminton memory, plus an ungrounded profileUpdate for `occupation`
+        //    (and an ungrounded `location` change without any location memory!).
+        //    Neither may fall back to attaching `badmintonMem.id`!
+        h.runtime.archive.append({
+            discordMessageId: 'm-bad-1',
+            scope,
+            authorId: 'u-alice',
+            authorName: 'Alice',
+            role: 'user',
+            content: '我每個禮拜二都會去打羽球',
+            createdAt: '2026-10-11T10:00:00.000Z',
+        });
+        proposalPayload = JSON.stringify({
+            memoriesToAdd: [
+                {
+                    tier: 'semantic',
+                    category: 'preference',
+                    content: 'Alice：每週二固定去打羽球',
+                    ownerUserId: 'u-alice',
+                    relatedUserIds: ['u-alice'],
+                    topics: ['運動'],
+                    sourceMessageIds: ['m-bad-1'],
+                    epistemicStatus: 'confirmed',
+                    importance: 0.76,
+                    confidence: 0.88,
+                },
+            ],
+            profileUpdates: [
+                // No matching memory in batch -> MUST be conservatively deferred!
+                { userId: 'u-alice', displayName: 'Alice', slotKey: 'occupation', value: '虛構職業' },
+                { userId: 'u-alice', displayName: 'Alice', slotKey: 'location', value: '未經證實的新城市' },
+            ],
+            merges: [],
+            invalidateIds: [],
+        });
+        await h.runtime.dreaming.consolidateScope(scope, 'manual');
+
+        const profileAfterBatch1 = h.runtime.profiles.getForUser(scope, 'u-alice')!;
+        expect(profileAfterBatch1.summary).toContain('台南安平');
+        expect(profileAfterBatch1.summary).not.toContain('虛構職業');
+        expect(profileAfterBatch1.summary).not.toContain('未經證實');
+
+        // Forgetting the badminton memory MUST NOT touch Alice's unrelated `location = 台南安平` profile fact!
+        const badMem = h.runtime.memoryStore
+            .listVisible(scope, { ownerUserId: 'u-alice' })
+            .find((m) => m.content.includes('羽球'))!;
+        h.runtime.memoryStore.forget({
+            viewerScope: scope,
+            actorUserId: 'u-alice',
+            isAdmin: false,
+            memoryId: badMem.id,
+        });
+        expect(h.runtime.profiles.getForUser(scope, 'u-alice')?.summary).toContain('台南安平');
+
+        // 3. Batch 2: Online extraction already inserted a pet memory (`deduped` during Dreaming) ->
+        //    Dreaming profileUpdate MUST still bind to that exact deduped memory so forget cleans it!
+        const preExtractedPet = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: 'Alice：養了一隻三花貓叫布丁',
+            targetScopeKey: 'guild:g-acc2',
+            targetScopeType: 'guild',
+            guildId: 'g-acc2',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['pet'],
+            sourceMessageIds: ['m-pet-1'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-alice:pet',
+            importance: 0.8,
+            confidence: 0.9,
+        }).memory!;
+        h.runtime.archive.append({
+            discordMessageId: 'm-pet-1',
+            scope,
+            authorId: 'u-alice',
+            authorName: 'Alice',
+            role: 'user',
+            content: '我養了一隻三花貓叫布丁',
+            createdAt: '2026-10-12T10:00:00.000Z',
+        });
+        proposalPayload = JSON.stringify({
+            memoriesToAdd: [
+                {
+                    tier: 'semantic',
+                    category: 'fact',
+                    content: 'Alice：養了一隻三花貓叫布丁',
+                    ownerUserId: 'u-alice',
+                    relatedUserIds: ['u-alice'],
+                    topics: ['pet'],
+                    sourceMessageIds: ['m-pet-1'],
+                    factKey: 'user:u-alice:pet',
+                    epistemicStatus: 'confirmed',
+                    importance: 0.8,
+                    confidence: 0.9,
+                },
+            ],
+            profileUpdates: [
+                { userId: 'u-alice', displayName: 'Alice', slotKey: 'pet', value: '三花貓叫布丁' },
+            ],
+            merges: [],
+            invalidateIds: [],
+        });
+        await h.runtime.dreaming.consolidateScope(scope, 'manual');
+        expect(h.runtime.profiles.getForUser(scope, 'u-alice')?.summary).toContain('布丁');
+
+        // Forgetting `preExtractedPet.id` cleanly cascades to remove `pet` while preserving `origLoc` (`台南安平`)!
+        h.runtime.memoryStore.forget({
+            viewerScope: scope,
+            actorUserId: 'u-alice',
+            isAdmin: false,
+            memoryId: preExtractedPet.id,
+        });
+        const finalSummary = h.runtime.profiles.getForUser(scope, 'u-alice')?.summary ?? '';
+        expect(finalSummary).not.toContain('布丁');
+        expect(finalSummary).toContain('台南安平');
+        expect(h.runtime.memoryStore.getById(origLoc.id)?.status).toBe('active');
+
+        await h.cleanup();
+    });
+
+    it('Forwards channelBound semantics across Online Extraction, addExplicitMemory, and Dreaming without breaking Guild-wide personal memories', async () => {
+        let proposalPayload = '';
+        const llm = new MockProvider({
+            id: 'antigravity',
+            responder: () => proposalPayload,
+        });
+        const h = createTestHarness({
+            providers: [llm],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            useLlmDreaming: true,
+        });
+
+        const opsChan = makeChannelScope('g-cb', 'c-ops');
+        const generalChan = makeChannelScope('g-cb', 'c-general');
+        const threadScope = makeThreadScope('g-cb', 't-sub', 'c-ops');
+
+        // 1. Online Extraction: channel-bound explicit stays in channel/thread, personal explicit stays in guild!
+        const cbCands = extractMemoryCandidates({
+            scope: opsChan,
+            messageId: 'cb-1',
+            authorId: 'u-alice',
+            authorName: 'Alice',
+            content: '幫我記住這個頻道每週五晚上十點跑例行備份',
+        });
+        expect(cbCands).toHaveLength(1);
+        expect(cbCands[0]!.targetScopeKey).toBe(opsChan.scopeKey);
+        expect(cbCands[0]!.targetScopeType).toBe('channel');
+
+        const guildCands = extractMemoryCandidates({
+            scope: opsChan,
+            messageId: 'cb-2',
+            authorId: 'u-alice',
+            authorName: 'Alice',
+            content: '幫我記住我每週三晚上固定去重訓',
+        });
+        expect(guildCands).toHaveLength(1);
+        expect(guildCands[0]!.targetScopeKey).toBe('guild:g-cb');
+        expect(guildCands[0]!.targetScopeType).toBe('guild');
+
+        // 2. addExplicitMemory with channelBound=true stays strictly inside threadScope (invisible to generalChan)
+        const threadExplicit = h.runtime.memoryStore.addExplicitMemory({
+            scope: threadScope,
+            actorUserId: 'u-alice',
+            actorName: 'Alice',
+            content: '本討論串限定規格：API 回傳欄位用 camelCase',
+            channelBound: true,
+        });
+        expect(threadExplicit.memory?.scopeKey).toBe(threadScope.scopeKey);
+        expect(
+            h.runtime.memoryStore
+                .listVisible(generalChan, { limit: 50 })
+                .some((m) => m.id === threadExplicit.memory?.id),
+        ).toBe(false);
+
+        // 3. Dreaming memoriesToAdd with channelBound=true stays in opsChan (never elevated to guild:g-cb)
+        h.runtime.archive.append({
+            discordMessageId: 'cb-3',
+            scope: opsChan,
+            authorId: 'u-alice',
+            authorName: 'Alice',
+            role: 'user',
+            content: '這個頻道限定只討論維運告警',
+            createdAt: '2026-10-13T10:00:00.000Z',
+        });
+        proposalPayload = JSON.stringify({
+            memoriesToAdd: [
+                {
+                    tier: 'semantic',
+                    category: 'explicit',
+                    content: '本頻道限定只討論維運告警',
+                    ownerUserId: 'u-alice',
+                    relatedUserIds: ['u-alice'],
+                    topics: ['技術與工作'],
+                    sourceMessageIds: ['cb-3'],
+                    epistemicStatus: 'explicit',
+                    importance: 0.9,
+                    confidence: 0.95,
+                    channelBound: true,
+                },
+            ],
+            profileUpdates: [],
+            merges: [],
+            invalidateIds: [],
+        });
+        await h.runtime.dreaming.consolidateScope(opsChan, 'manual');
+
+        const opsVisible = h.runtime.memoryStore.listVisible(opsChan, { limit: 50 });
+        const genVisible = h.runtime.memoryStore.listVisible(generalChan, { limit: 50 });
+        const opsOnlyMem = opsVisible.find((m) => m.content.includes('維運告警'));
+        expect(opsOnlyMem?.scopeKey).toBe(opsChan.scopeKey);
+        expect(genVisible.some((m) => m.content.includes('維運告警'))).toBe(false);
+
+        await h.cleanup();
+    });
+
+    it('Upgrades a real v5 SQLite WAL DB to v6 cleanly after consistent VACUUM INTO backup and restores pre-v6 snapshot intact', () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-v5-v6-'));
+        const dbPath = path.join(tmpDir, 'prod-sim.sqlite');
+        const backupPath = path.join(tmpDir, 'prod-sim.v5.backup.sqlite');
+        try {
+            // 1. Seed a genuine v5 WAL database with existing sessions + active 2-char CJK memories
+            const v5 = new DatabaseSync(dbPath);
+            v5.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+            for (const m of ALL_MIGRATIONS.filter((x) => x.version <= 5)) {
+                v5.exec(m.sql);
+                v5.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+                    m.version,
+                    m.name,
+                    '2026-10-01T00:00:00.000Z',
+                );
+            }
+            v5.prepare(
+                `INSERT INTO sessions
+                 (scope_key, scope_type, guild_id, channel_id, generation, active_provider, persona_revision, last_active_at, created_at, updated_at)
+                 VALUES ('guild:g5:channel:c5', 'channel', 'g5', 'c5', 2, 'antigravity', 'rev-v5', '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z')`,
+            ).run();
+            v5.prepare(
+                `INSERT INTO memories (
+                    id, tier, category, content, normalized_hash,
+                    scope_key, scope_type, guild_id, channel_id, owner_user_id,
+                    related_user_ids, topics, source_message_ids, source_fingerprint,
+                    epistemic_status, status, superseded_by, fact_key,
+                    importance, confidence, recall_count, last_recalled_at,
+                    expires_at, created_at, updated_at
+                ) VALUES ('m-v5-1', 'semantic', 'fact', '阿宇定居高雄愛吃壽司', ?, 'guild:g5', 'guild', 'g5', 'c5', 'u-1', '["u-1"]', '["美食"]', '[]', NULL, 'confirmed', 'active', NULL, NULL, 0.8, 0.9, 0, NULL, NULL, '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z')`,
+            ).run(hashNormalized('阿宇定居高雄愛吃壽司'));
+
+            // 2. Consistent atomic SQLite backup via VACUUM INTO (WAL-safe online snapshot)
+            v5.prepare('VACUUM INTO ?').run(backupPath);
+            v5.close();
+
+            // 3. Upgrade v5 -> v6 via BotDatabase.migrate()
+            const upgraded = new BotDatabase(dbPath);
+            expect(upgraded.migrate()).toEqual([6]);
+            expect(upgraded.getAppliedMigrationVersions()).toEqual([1, 2, 3, 4, 5, 6]);
+            expect(upgraded.checkFts5()).toBe(true);
+            const cjkHit = upgraded.sqlite
+                .prepare('SELECT memory_id FROM memories_fts_cjk WHERE memories_fts_cjk MATCH \'"高雄" OR "壽司"\'')
+                .all() as Array<{ memory_id: string }>;
+            expect(cjkHit.map((r) => r.memory_id)).toEqual(['m-v5-1']);
+            upgraded.close();
+
+            // 4. Simulate rollback: remove v6 DB (+ WAL/SHM) and restore consistent v5 backup snapshot
+            for (const suffix of ['', '-wal', '-shm']) {
+                const p = `${dbPath}${suffix}`;
+                if (fs.existsSync(p)) fs.unlinkSync(p);
+            }
+            fs.copyFileSync(backupPath, dbPath);
+
+            const restored = new DatabaseSync(dbPath);
+            const versions = (
+                restored.prepare('SELECT version FROM schema_migrations ORDER BY version ASC').all() as Array<{
+                    version: number;
+                }>
+            ).map((r) => r.version);
+            expect(versions).toEqual([1, 2, 3, 4, 5]);
+            const restoredMem = restored
+                .prepare("SELECT content FROM memories WHERE id = 'm-v5-1'")
+                .get() as { content: string };
+            expect(restoredMem.content).toBe('阿宇定居高雄愛吃壽司');
+            const restoredSession = restored
+                .prepare("SELECT persona_revision FROM sessions WHERE scope_key = 'guild:g5:channel:c5'")
+                .get() as { persona_revision: string };
+            expect(restoredSession.persona_revision).toBe('rev-v5');
+            restored.close();
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });

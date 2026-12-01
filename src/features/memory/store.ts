@@ -253,12 +253,14 @@ export class MemoryStore {
     topics?: string[];
     factKey?: string;
     profileSlotKey?: string;
+    channelBound?: boolean;
   }): IngestResult {
     const tier = input.tier ?? 'semantic';
     const { targetScopeKey, targetScopeType } = resolveMemoryTargetScope(input.scope, {
       tier,
       category: 'explicit',
       ownerUserId: input.actorUserId,
+      channelBound: input.channelBound,
     });
 
     const result = this.ingestCandidate(input.scope, {
@@ -693,7 +695,26 @@ export class MemoryStore {
     const invalidatedIds: string[] = [];
     const rebuiltProfiles = new Set<string>();
     const guildScopeKey = input.originScope.guildId ? `guild:${input.originScope.guildId}` : null;
-    const totalBatchAdditions = [...input.addedByOwner.values()].reduce((acc, ids) => acc + ids.length, 0);
+
+    // Resolve candidate replacement MemoryRecords once so we verify slot / update / provenance
+    // relatedness instead of blindly accepting any arbitrary memory added by the same user.
+    const replacementsByOwner = new Map<string, MemoryRecord[]>();
+    const originScopeReplacements: MemoryRecord[] = [];
+    for (const [ownerKey, repIds] of input.addedByOwner.entries()) {
+      const records: MemoryRecord[] = [];
+      for (const repId of repIds) {
+        const rec = this.getById(repId);
+        if (rec && rec.status === 'active') {
+          records.push(rec);
+          if (rec.scopeKey === input.originScope.scopeKey) {
+            originScopeReplacements.push(rec);
+          }
+        }
+      }
+      if (records.length > 0) {
+        replacementsByOwner.set(ownerKey, records);
+      }
+    }
 
     this.db.transaction(() => {
       const now = new Date().toISOString();
@@ -719,19 +740,21 @@ export class MemoryStore {
           continue;
         }
 
-        // 2. Owner & replacement evidence check (conservative: prevents hallucinated deletion)
-        let supersededBy: string | null = null;
+        // 2. Owner & verifiable replacement evidence check (conservative: adding an unrelated fact
+        //    such as a game preference MUST NEVER authorize invalidating allergy/location/occupation).
+        let verifiedReplacement: MemoryRecord | null = null;
         if (mem.ownerUserId) {
           if (!input.batchAuthorIds.has(mem.ownerUserId)) continue;
-          const ownerReplacements = input.addedByOwner.get(mem.ownerUserId) ?? [];
-          if (ownerReplacements.length === 0) continue;
-          supersededBy = ownerReplacements[0] ?? null;
+          const ownerCandidates = replacementsByOwner.get(mem.ownerUserId) ?? [];
+          verifiedReplacement = findVerifiedReplacement(mem, ownerCandidates);
         } else {
-          // Unowned fact: must live strictly in originScope and require batch update evidence
-          if (!inExactOrigin || totalBatchAdditions === 0) continue;
+          // Unowned fact: must live strictly in originScope and match a verified replacement in originScope
+          if (!inExactOrigin) continue;
+          verifiedReplacement = findVerifiedReplacement(mem, originScopeReplacements);
         }
 
-        if (supersededBy === mem.id) continue;
+        if (!verifiedReplacement || verifiedReplacement.id === mem.id) continue;
+        const supersededBy = verifiedReplacement.id;
 
         this.db.sqlite
           .prepare(
@@ -840,9 +863,11 @@ export class MemoryStore {
       seen.add(mid);
       const m = this.getById(mid);
       if (!m || m.status !== 'active') continue;
-      // Strict same-scope & same-owner merge invariant (never merge across scopes or owners!)
+      // Strict same-scope, same-owner, and verifiable relatedness invariant
+      // (never merge across scopes, owners, tiers, distinct fact slots, or unrelated topics!)
       if (m.scopeKey !== keep.scopeKey) continue;
       if ((m.ownerUserId ?? null) !== (keep.ownerUserId ?? null)) continue;
+      if (!areMemoriesMergeRelated(keep, m)) continue;
       validTargets.push(m);
     }
 
@@ -1032,4 +1057,186 @@ function parseJsonStrArray(raw: unknown): string[] {
   } catch {
     return [];
   }
+}
+
+const GENERIC_TOPICS = new Set<string>(['手動記憶', '日常', '對話摘要', '事件', '偏好']);
+
+const UPDATE_SEMANTIC_RE =
+  /(?:搬到|搬去|遷到|遷去|定居|改喝|改吃|改用|改玩|改叫|改住|改成|轉職|離職|換成|不再|戒掉|退坑|沒在|取消|已改|變成|\b(?:moved|switched|quit|stopped|no longer|changed to|replaced)\b)/i;
+
+const RELATEDNESS_STOP_TOKENS = new Set<string>([
+  '明確', '要求', '記住', '現在', '最近', '以前', '之前', '目前', '已經', '沒有', '不是',
+  '可以', '這個', '那個', '大家', '喜歡', '討厭', '平常', '通常', '每天', '週末', '一下',
+  '非常', '特別', '一直', '其實', '應該', '可能', '大概', '我們', '自己', '剛剛', '後來',
+]);
+
+function inferMemoryFactFamilies(mem: MemoryRecord): Set<string> {
+  const families = new Set<string>();
+  const fk = (mem.factKey ?? '').toLowerCase();
+  if (fk) {
+    if (fk.includes(':allergy')) families.add('allergy');
+    else if (fk.endsWith(':location')) families.add('location');
+    else if (fk.endsWith(':occupation')) families.add('occupation');
+    else if (fk.endsWith(':birthday')) families.add('birthday');
+    else if (fk.endsWith(':nickname')) families.add('nickname');
+    else if (fk.endsWith(':pet')) families.add('pet');
+    else if (fk.includes(':pref:drink')) families.add('pref:drink');
+    else if (fk.includes(':pref:food')) families.add('pref:food');
+    else if (fk.includes(':pref:game')) families.add('pref:game');
+    else if (fk.includes(':pref:editor')) families.add('pref:editor');
+    else if (fk.includes(':pref:music')) families.add('pref:music');
+    else if (fk.includes(':pref:media')) families.add('pref:media');
+    if (families.size > 0) return families;
+  }
+
+  const text = `${mem.content} ${mem.topics.join(' ')}`;
+  if (/(?:過敏|不能碰|allerg)/i.test(text) || mem.topics.includes('過敏')) {
+    families.add('allergy');
+  }
+  if (/(?:住在|搬到|搬去|定居|居住|住處|\blives?\s+in\b|\bmoved\s+to\b)/i.test(text) || mem.topics.includes('location') || mem.topics.includes('居住')) {
+    families.add('location');
+  }
+  if (/(?:工程師|架構師|設計師|職業|工作|上班|轉職|離職|職務|\bengineer\b|\bdeveloper\b|\bjob\b|\boccupation\b)/i.test(text) || mem.topics.includes('occupation')) {
+    families.add('occupation');
+  }
+  if (/(?:生日|\bbirthday\b)/i.test(text) || mem.topics.includes('birthday')) {
+    families.add('birthday');
+  }
+  if (/(?:稱呼|綽號|暱稱|\bnickname\b)/i.test(text) || mem.topics.includes('稱呼')) {
+    families.add('nickname');
+  }
+  if (/(?:養了|有養|寵物|三花貓|黃金獵犬|毛孩|\bpet\b|\bcat\b|\bdog\b)/i.test(text) || mem.topics.includes('pet') || mem.topics.includes('寵物')) {
+    families.add('pet');
+  }
+  if (/(?:咖啡|拿鐵|美式|抹茶|奶茶|珍奶|紅茶|綠茶|烏龍茶|飲料|手沖|espresso|\bcoffee\b|\btea\b|\bdrink\b)/i.test(text) || mem.topics.includes('飲料')) {
+    families.add('pref:drink');
+  }
+  if (!families.has('allergy') && (/(?:拉麵|壽司|炒飯|鍋貼|火鍋|燒肉|牛排|香菜|料理|美食|愛吃|不吃|\bfood\b|\bramen\b|\bsushi\b)/i.test(text) || mem.topics.includes('美食'))) {
+    families.add('pref:food');
+  }
+  if (/(?:遊戲|薩爾達|原神|魔物獵人|排位|Steam|Switch|PS5|Minecraft|Valorant|\bgame\b|\bgaming\b)/i.test(text) || mem.topics.includes('遊戲')) {
+    families.add('pref:game');
+  }
+  if (/(?:編輯器|Neovim|VSCode|Vim|Atom|Zed|Emacs|\beditor\b|\bide\b)/i.test(text)) {
+    families.add('pref:editor');
+  }
+  return families;
+}
+
+function hasSetIntersection<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
+  for (const item of a) {
+    if (b.has(item)) return true;
+  }
+  return false;
+}
+
+function extractSubstantiveTokens(text: string): Set<string> {
+  const out = new Set<string>();
+  const lower = text.toLowerCase();
+  for (const m of lower.matchAll(/[a-z0-9_]{3,}/g)) {
+    out.add(m[0]);
+  }
+  const cjk = buildCjkBigramIndexText(lower).split(' ').filter(Boolean);
+  for (const tok of cjk) {
+    if (Array.from(tok).length < 2) continue;
+    if (RELATEDNESS_STOP_TOKENS.has(tok)) continue;
+    out.add(tok);
+  }
+  return out;
+}
+
+function countTokenOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  let count = 0;
+  for (const tok of a) {
+    if (b.has(tok)) count++;
+  }
+  return count;
+}
+
+function shareSpecificTopic(a: MemoryRecord, b: MemoryRecord): boolean {
+  const aTopics = new Set(a.topics.filter((t) => !GENERIC_TOPICS.has(t)));
+  return b.topics.some((t) => !GENERIC_TOPICS.has(t) && aTopics.has(t));
+}
+
+function shareSourceProvenance(a: MemoryRecord, b: MemoryRecord): boolean {
+  if (a.sourceMessageIds.length === 0 || b.sourceMessageIds.length === 0) return false;
+  const aSet = new Set(a.sourceMessageIds);
+  return b.sourceMessageIds.some((id) => aSet.has(id));
+}
+
+/**
+ * Verifies whether any newly added memory in the current Dreaming batch provides concrete
+ * replacement evidence for `oldMem` (same factKey/family, shared provenance, or explicit update
+ * semantics with topical/content overlap). Conservative: returns null when ambiguous so unrelated
+ * facts are never invalidated.
+ */
+function findVerifiedReplacement(
+  oldMem: MemoryRecord,
+  candidates: readonly MemoryRecord[],
+): MemoryRecord | null {
+  if (candidates.length === 0) return null;
+
+  // 1. Exact factKey match always wins cleanly
+  if (oldMem.factKey) {
+    const exactKey = candidates.find((c) => c.id !== oldMem.id && c.factKey === oldMem.factKey);
+    if (exactKey) return exactKey;
+  }
+
+  const oldFamilies = inferMemoryFactFamilies(oldMem);
+  const oldTokens = extractSubstantiveTokens(oldMem.content);
+
+  for (const rep of candidates) {
+    if (rep.id === oldMem.id) continue;
+    // Distinct explicit factKeys NEVER supersede each other (e.g. pref:game cannot replace location/allergy)
+    if (oldMem.factKey && rep.factKey && oldMem.factKey !== rep.factKey) continue;
+
+    const repFamilies = inferMemoryFactFamilies(rep);
+    // Distinct known attribute families NEVER supersede each other
+    if (oldFamilies.size > 0 && repFamilies.size > 0 && !hasSetIntersection(oldFamilies, repFamilies)) {
+      continue;
+    }
+
+    // Verified evidence A: same inferred attribute family (e.g. old location -> new location)
+    if (oldFamilies.size > 0 && repFamilies.size > 0 && hasSetIntersection(oldFamilies, repFamilies)) {
+      return rep;
+    }
+
+    // Verified evidence B: shared source message provenance (same utterance re-extracted/refined)
+    if (shareSourceProvenance(oldMem, rep)) {
+      return rep;
+    }
+
+    // Verified evidence C: explicit update semantics + topical or substantive entity overlap
+    if (UPDATE_SEMANTIC_RE.test(rep.content)) {
+      if (shareSpecificTopic(oldMem, rep)) return rep;
+      const repTokens = extractSubstantiveTokens(rep.content);
+      if (countTokenOverlap(oldTokens, repTokens) >= 2) return rep;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Conservative relatedness guard for Dreaming merges: prevents combining unrelated facts
+ * (e.g. allergy + gaming preference, or distinct fact slots) even when owned by the same user.
+ */
+function areMemoriesMergeRelated(keep: MemoryRecord, target: MemoryRecord): boolean {
+  if (keep.tier !== target.tier) return false;
+  if (keep.factKey && target.factKey) {
+    return keep.factKey === target.factKey;
+  }
+
+  const keepFamilies = inferMemoryFactFamilies(keep);
+  const targetFamilies = inferMemoryFactFamilies(target);
+  if (keepFamilies.size > 0 && targetFamilies.size > 0) {
+    return hasSetIntersection(keepFamilies, targetFamilies);
+  }
+
+  if (shareSourceProvenance(keep, target)) return true;
+  if (keep.category === target.category && shareSpecificTopic(keep, target)) return true;
+
+  const keepTokens = extractSubstantiveTokens(keep.content);
+  const targetTokens = extractSubstantiveTokens(target.content);
+  return countTokenOverlap(keepTokens, targetTokens) >= 2;
 }

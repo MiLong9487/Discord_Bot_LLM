@@ -25,6 +25,7 @@ export const DreamingMemoryAddSchema = z.object({
     .default('confirmed'),
   importance: z.number().min(0).max(1).default(0.65),
   confidence: z.number().min(0).max(1).default(0.75),
+  channelBound: z.boolean().optional(),
 });
 
 export const DreamingProfileUpdateSchema = z.object({

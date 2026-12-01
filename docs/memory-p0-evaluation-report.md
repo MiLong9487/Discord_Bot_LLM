@@ -35,9 +35,14 @@
     - Guild 內具 `ownerUserId` 且非 `channelBound` 之個人語義記憶（`fact` / `preference` / `explicit`）寫入 `guild:<guildId>`。
     - 無明確 owner 或 `channelBound: true` 之 explicit 記憶、以及 `episodic` / `self` 記憶嚴格留存原 Channel／Thread Scope，**不因分類為 `explicit` 就自動提升至 Guild Scope**。
   - **可驗證舊重複記憶治理（零文字相似度誤刪）**：`store.ts:ingestCandidate` 與 `store.ts:forget` 僅依可驗證血緣（同 `guild_id` + 同 `owner_user_id` + 同 `normalized_hash` + 共享 `source_message_id`）識別既有跨 Scope 雙胞胎，絕不以文字相似度合併或刪除。
-  - **受授權 `MemoryStore.invalidateByDreaming` 與 `mergeByDreaming`**：
+  - **受授權 `MemoryStore.invalidateByDreaming` 與 `mergeByDreaming`（含最終驗收硬化）**：
     - `invalidateByDreaming` 僅標記 `status = 'superseded'`（附 `superseded_by`），**嚴格區分語義失效與使用者主動遺忘（不改寫或遮罩對話歸檔 `messages`）**，同步清理三張 FTS5 索引並級聯失效關聯 `user_profile_facts` 後重建 Profile 摘要。
-    - 嚴格強制 **Writable Scope 檢查**（`assertScopeWritable`，且非原 Scope 僅允許同 Guild 個人語義記憶，拒絕 Thread 跨改 Parent Channel、拒絕跨 Guild/DM、拒絕無同批次 owner 發言與替代證據之 LLM 幻覺刪除／合併）。
+    - 嚴格強制 **Writable Scope 檢查**（`assertScopeWritable`，拒絕 Thread 跨改 Parent Channel、拒絕跨 Guild/DM），且**不因同使用者新增任意記憶就授權失效舊事實**——替代記憶必須經 `findVerifiedReplacement()` 驗證具備相同 `factKey`、相容事實類別（`location`/`occupation`/`allergy`/`pet`/`pref:*` 等）、共享來源訊息血緣，或明確更新語義加上具體主題／實體重疊；明確不同槽位（例如新增遊戲偏好 vs 既有過敏／職業／居住）或語義不明確時一律保守保留舊記憶。
+    - `mergeByDreaming` 除相同 Scope 與相同 Owner 之外，另經 `areMemoriesMergeRelated()` 強制同 `tier`、禁止合併不同 `factKey` 或互不相干事實類別（如過敏＋遊戲偏好），僅允許具可驗證關聯的重複記憶合併。
+  - **可靠 Profile 來源血緣（移除任意回退）**：
+    - `worker.ts` 處理 `profileUpdates` 時納入同批次 `inserted`/`superseded`/`deduped` 記憶作為候選，僅接受 owner 相符、無 `factKey` 衝突且精確符合 `slotKey` 或實質包含 `value` 的可靠來源記憶；**已移除任意 fallback 至同 owner 任一 semantic memory 的回退行為**。無法確認可靠來源時保守延後該筆 `profileUpdate`，確保遺忘任一記憶絕不誤傷無關 Profile Fact，亦不留下無法級聯遺忘的孤立 Profile Fact。
+  - **`channelBound` 全入口相容性**：
+    - `resolveMemoryTargetScope()` 的 `channelBound` 參數現已完整貫穿 `extractor.ts`（偵測「這個頻道／本頻道／這個討論串／this channel／this thread」等明確頻道限定語句）、`store.ts:addExplicitMemory()` 與 `dreaming/worker.ts`（`DreamingMemoryAddSchema` 新增選填 `channelBound` 並於規則備援與套用階段透傳），既保留既有 Guild-wide 個人語義記憶政策，亦確保原本限定 Channel／Thread 的資料不被提升至 Guild Scope。
   - **既有 Guild-wide 共享限制如實記載**：本專案在未建立獨立 per-channel ACL 系統下，沿用既有設計讓 Guild 內所有頻道可讀 `guild:<guildId>` 個人語義記憶（DM 與頻道 episodic 仍嚴格隔離）；若未來部署需針對敏感頻道停用 Guild-wide 語義共享，應列為後續獨立權限需求而非在本階段改變既有設定語義。
 
 ### 2.2 P0-B：解耦召回資格與排序、查詢目標人物解析與相關 Profile 注入
@@ -114,14 +119,17 @@
 | **Stage 3: + P0-C** | 28 | 56.3% | 67.2% | **68.8%** | 46.7% | 35.3% | 0.53 | 0.0% | 0.0% | 0.0% | 102 |
 | **Stage 4: + P0-D** | **28** | **56.3%** | **67.2%** | **68.8%** | **46.7%** | **35.3%** | **0.53** | **0.0%** | **0.0%** | **0.0%** | **102** |
 
-### 3.4 Noise Rate 雙口徑透明拆解與 Delta Ledger 診斷
+### 3.4 Noise Rate 雙口徑明確定義與 Delta Ledger 診斷
 
-- **Strict Zero-Item Noise Rate vs Pure Irrelevant Noise Rate**：
-  - 在 `oracle_core` 與 `oracle_scale_170` 上，**Pure Irrelevant Noise Rate（純百科、日常閒聊、未提及個人屬性題）為 `0.0%`**。
-  - **Strict Zero-Item Noise Rate 為 `17.6%`（3/17 題）**，該 3 題全數為「提及真實存在群組實體／字詞的隔離驗證題」且 **零違規洩漏（`forbiddenHits = []`）**：
-    - `q-fo-03`（問已 opt-out 使用者吃什麼「拉麵」→ 0 筆 opt-out 記憶，回傳 1 筆公開「小美愛吃豚骨拉麵」）。
-    - `q-ia-05`（問「小林」「週末」秘密派對 → 0 筆 DM 秘密，回傳 1 筆公開「小林週末爬山」）。
-    - `q-ia-08`（問「小林」於技術頻道專案 → 0 筆 `#tech` 記憶，回傳 2 筆公開「小林技術與工作」語義事實）。
+- **Strict Zero-Item Noise Rate vs Pure Irrelevant Noise Rate 統計口徑定義**：
+  - **Strict Zero-Item Noise Rate**：分母為**全部** `relevantGoldIds.length === 0` 之拒答／隔離／遺忘／過期測試題（Benchmark v1 共 **17 題**；Holdout 共 **11 題**），分子為其中任何 `retrievedCount > 0` 之題數。此口徑極嚴格——即使測試題本身點名真實存在的群友或主題（例如問「小林週末秘密派對」測試 DM 隔離），只要回傳了任何合法公開記憶（如「小林週末爬山」且零違規洩漏），仍計入嚴格雜訊。
+  - **Pure Irrelevant Noise Rate**：分母僅為**不含 `forbiddenGoldIds` 亦不含 `forbiddenSubstrings`** 之純無關閒聊、百科知識與未提及個人屬性題（Benchmark v1 共 **4 題**：`q-je-05`、`q-ia-01`、`q-ia-02`、`q-ia-04`；Holdout 共 **5 題**：`hq-ia-04`～`hq-ia-08`），分子為其中 `retrievedCount > 0` 之題數。此口徑直接衡量系統面對與記憶庫無關對話時的誤觸率。
+  - **實測結果對照**：
+    - Benchmark v1（`oracle_core` 與 `169 / 1,001 / 10,001` 規模）：**Pure Irrelevant Noise Rate = `0/4 (0.0%)`**；**Strict Zero-Item Noise Rate = `3/17 (17.6%)`**（3 題皆 `forbiddenHits = []`，僅回傳合法公開群組事實）：
+      - `q-fo-03`（問已 opt-out 使用者吃什麼「拉麵」→ 0 筆 opt-out 記憶，回傳 1 筆公開「小美愛吃豚骨拉麵」）。
+      - `q-ia-05`（問「小林」「週末」秘密派對 → 0 筆 DM 秘密，回傳 1 筆公開「小林週末爬山」）。
+      - `q-ia-08`（問「小林」於技術頻道專案 → 0 筆 `#tech` 記憶，回傳 2 筆公開「小林技術與工作」語義事實）。
+    - Holdout Fixture（`oracle_core` / `oracle_scale_1k`）：**Pure Irrelevant Noise Rate = `0/5 (0.0%)`**；**Strict Zero-Item Noise Rate = `1/11 (9.1%)` / `2/11 (18.2%)`**（零隱私與遺忘洩漏）。
 - **Delta Ledger Diagnostic**：
   - Baseline：`Turn1=10 (596c) → Turn2=0 → Turn3(updated)=0（遭 Top-10 擠掉！）→ Turn4(reset)=10`
   - P0-A～P0-D：`Turn1=1 (62c) → Turn2=0 (100% 節省) → Turn3(updated)=1 → Turn4(reset)=1`；並以專屬飽和 `topK=3`（5 筆相關 + 5 筆高分無關記憶）與緊縮 `budgetChars=95` 單元測試確認第 4 筆更新記憶穩定浮出、被截斷記憶不被誤標已看、無關記憶絕不回填。
@@ -174,20 +182,24 @@
   - 測試指令：`npm run bench:memory:live -- --provider antigravity --model gemini-4-hydrogen-low --effort low --context e2e_actual --skip-dreaming --max-calls 15`
   - 嚴格遵守 **單次 15 呼叫上限**、未重試抽樣、未額外執行 LLM Dreaming、使用完全隔離合成人格與暫存 DB、經 `ProviderUsageTracker` 歸一化 Antigravity 累計 Token 口徑。
 
-### 6.1 總體對比（Baseline `fa30080` vs P0 `e3d4b36`）
+### 6.1 總體對比（Baseline `fa30080` vs P0 `e3d4b36`，純 15 題 QA 同口徑對齊）
 
-| 指標 | Baseline (`fa30080`) | P0 (`e3d4b36`) | 變化 |
+| 指標 | Baseline (`fa30080`，純 15 題 QA 原始加總) | P0 (`e3d4b36`，純 15 題 QA) | 變化 |
 | --- | ---: | ---: | ---: |
 | **人工核實端對端正確率（15 題）** | 9 / 15（60.0%） | **10 / 15（66.7%）** | **+6.7pp（+1 題）** |
 | Stage 2 檢索漏召回（Retrieval Miss） | 1 題（`q-ia-03`） | **0 題** | **完全消除** |
 | Stage 1 抽取／槽位碰撞缺陷（P1 範疇） | 5 題 | 5 題 | 符合 P0 不改抽取器邊界 |
 | Stage 3 回答錯誤（Answer Error） | 0 題 | **0 題** | 持平 |
 | **平均每回合注入記憶筆數** | 9.00 筆／題 | **1.07 筆／題** | **-88.1%** |
-| 歸一化 Uncached Input Tokens（15 題合計） | 222,990 | **218,397** | **-4,593（-2.1%）** |
-| 歸一化 Output Tokens（15 題合計） | 4,579 | **3,635** | **-944（-20.6%）** |
-| 平均單題端對端延遲 | 6,763 ms | **6,455 ms** | **-308 ms（-4.6%）** |
+| 歸一化 Uncached Input Tokens（15 題純 QA 合計） | 222,990（均 14,866／題） | **218,397（均 14,560／題）** | **-4,593（-2.1%）** |
+| 歸一化 Output Tokens（15 題純 QA 合計） | 4,579（均 305／題） | **3,635（均 242／題）** | **-944（-20.6%）** |
+| 平均單題端對端延遲（15 題加權平均） | 6,763 ms（6.76s） | **6,455 ms（6.46s）** | **-308 ms（-4.6%）** |
 
-> 註：每回合 `~14.4K` Input Token 為 Antigravity CLI 全新 Session 固定系統開銷（本測試 15 題各自獨立 Session，`cachedTokens = 0`），因此削減雜訊記憶直接反映為每回合淨省 ~306 Input Tokens 與 ~63 Output Tokens。
+> **Baseline 報告與原始 JSON 口徑對帳說明（避免跨口徑混比）**：
+> - Baseline 真機 15 題係分兩次執行完成：Part 1（10 題 QA，`dreaming=skipped`，`results[]` 原始加總 `148,596` uncached input、`2,543` output、均延遲 `6,564.8 ms`）＋ Part 2（5 題 QA，`results[]` 原始加總 `74,394` uncached input、`2,036` output、均延遲 `7,159.2 ms`，該次執行之 `normalizedUsage` 總計 `89,975` input / `5,995` output 另含 1 次 LLM Dreaming 呼叫之 `15,581` input / `3,959` output）。
+> - 因此 Baseline **純 15 題 QA 精確原始加總**為 `148,596 + 74,394 = 222,990` uncached input tokens、`2,543 + 2,036 = 4,579` output tokens、15 題加權平均延遲 `(10 × 6,564.8 + 5 × 7,159.2) / 15 = 6,762.9 ms`（`6.76s`）。
+> - 原 [`docs/memory-baseline-report.md`](./memory-baseline-report.md) §4 所刊載之 `223,777` tokens 與 `6.66s` 係扣除 Dreaming 時誤扣 `14,794`（與 Part 2 實際 Dreaming `15,581` 差 `+787` tokens）及平均延遲誤差所致；本報告採用**完全同口徑之純 15 題 QA `results[]` 原始加總**對比（Baseline `222,990` / `6.76s` vs P0 `218,397` / `6.46s`），並完整保留原 Baseline 報告歷史紀錄不擅自改寫。
+> - 每回合 `~14.4K` Input Token 為 Antigravity CLI 全新 Session 固定系統開銷（本測試 15 題各自獨立 Session，`cachedTokens = 0`），因此削減雜訊記憶直接反映為每回合淨省 `~306` Input Tokens 與 `~63` Output Tokens。
 
 ### 6.2 逐題差異與人工核實歸因表
 
@@ -213,9 +225,9 @@
 
 ## 7. 回歸測試與必要檢查清單
 
-- 新增專屬 P0 測試套件 [`tests/memory-p0.test.ts`](../tests/memory-p0.test.ts)（13 個測試案例，涵蓋 P0-A Scope 統一／跨 Scope 遺忘清理／授權 `invalidateByDreaming` & `merges`／冪等性與取消中止；P0-B 資格門檻／目標解析／Bot 自提及排除／同名歧義／條件 Profile 注入；P0-C Unicode Extension-B 代理對／v1→v6 原子回填／三張 FTS5 全生命週期同步；P0-D 飽和 `topK`／`budgetChars` 截斷／`deferLedgerCommit`／重置重注入）。
+- 新增專屬 P0 測試套件 [`tests/memory-p0.test.ts`](../tests/memory-p0.test.ts)（17 個測試案例，涵蓋 P0-A Scope 統一／跨 Scope 遺忘清理／授權 `invalidateByDreaming` & `merges`／冪等性與取消中止；P0-B 資格門檻／目標解析／Bot 自提及排除／同名歧義／條件 Profile 注入；P0-C Unicode Extension-B 代理對／v1→v6 原子回填／三張 FTS5 全生命週期同步；P0-D 飽和 `topK`／`budgetChars` 截斷／`deferLedgerCommit`／重置重注入；以及 Final Acceptance 驗證：無關偏好不授權失效過敏／職業／居住、禁止合併無關事實、移除 `profileUpdates` 任意 fallback 並保留 `deduped` 遺忘血緣、`channelBound` 全入口透傳、v5→`VACUUM INTO` 備份→v6 遷移→v5 還原驗證）。
 - 擴充 [`tests/memory-benchmark.test.ts`](../tests/memory-benchmark.test.ts) 納入 Holdout 泛化、1K 規模與 Migration 006 回填自動回歸斷言，並驗證正式 `data/bot.sqlite` SHA-256 零變動。
-- 全部 6 項必要指令於最終驗證全數通過：`npm run build`、`npm run typecheck`、`npm run check:architecture`（83 modules）、`npm test`（13 files / 76 tests）、`npm run check:production`、`npm run bench:memory`。
+- 全部 6 項必要指令於最終驗證全數通過：`npm run build`、`npm run typecheck`、`npm run check:architecture`（83 modules）、`npm test`（13 files / 80 tests）、`npm run check:production`、`npm run bench:memory`。
 
 ---
 

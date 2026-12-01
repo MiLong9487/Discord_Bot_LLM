@@ -536,6 +536,9 @@ export class DreamingWorker {
           epistemicStatus: c.epistemicStatus === 'outdated' ? 'confirmed' : c.epistemicStatus,
           importance: c.importance,
           confidence: c.confidence,
+          channelBound:
+            scope.scopeType !== 'dm' &&
+            (c.targetScopeType === 'channel' || c.targetScopeType === 'thread'),
         });
         if (c.profileSlot) {
           profileUpdates.push({
@@ -598,7 +601,9 @@ export class DreamingWorker {
     let summaryCreated = false;
     const validMsgIds = new Set(messages.map((m) => m.discordMessageId));
     const batchAuthorIds = new Set(messages.map((m) => m.authorId));
-    const addedMemories: MemoryRecord[] = [];
+    // All memories verified in this batch (inserted, superseded, or deduped) for accurate profile lineage
+    const batchResolvedMemories: MemoryRecord[] = [];
+    // Newly written memories only (inserted / superseded) as replacement evidence for invalidateByDreaming
     const addedByOwner = new Map<string, string[]>();
 
     // 1. Apply proposed memories via shared resolveMemoryTargetScope + MemoryStore + MemoryGate
@@ -611,6 +616,7 @@ export class DreamingWorker {
         tier: item.tier,
         category: item.category,
         ownerUserId: item.ownerUserId,
+        channelBound: item.channelBound,
       });
 
       const res = this.memoryStore.ingestCandidate(scope, {
@@ -631,8 +637,14 @@ export class DreamingWorker {
         confidence: item.confidence,
       });
 
+      if (
+        res.memory &&
+        (res.action === 'inserted' || res.action === 'superseded' || res.action === 'deduped')
+      ) {
+        batchResolvedMemories.push(res.memory);
+      }
+
       if (res.memory && (res.action === 'inserted' || res.action === 'superseded')) {
-        addedMemories.push(res.memory);
         const ownerKey = res.memory.ownerUserId ?? '__unowned__';
         const list = addedByOwner.get(ownerKey) ?? [];
         list.push(res.memory.id);
@@ -646,8 +658,9 @@ export class DreamingWorker {
       }
     }
 
-    // 2. Apply validated profile updates (blocked if sensitive, memory_disabled, or user not in batch)
-    //    Attach matching sourceMemoryId when available so forget / invalidation cleanly rebuilds profiles.
+    // 2. Apply validated profile updates (blocked if sensitive, memory_disabled, user not in batch,
+    //    or lacking a verifiable sourceMemoryId in this batch — NEVER fall back to an arbitrary
+    //    unrelated semantic memory, which would corrupt forget lineage!)
     for (const pu of proposal.profileUpdates) {
       if (!batchAuthorIds.has(pu.userId)) continue;
       if (detectSensitiveContent(pu.value).hasSecret) continue;
@@ -655,13 +668,24 @@ export class DreamingWorker {
       if (scope.scopeType === 'dm' && scope.userId && scope.userId !== pu.userId) continue;
 
       const valueLower = pu.value.trim().toLowerCase();
-      const matchedSource =
-        addedMemories.find(
-          (m) =>
-            m.ownerUserId === pu.userId &&
-            (m.factKey?.endsWith(`:${pu.slotKey}`) || m.content.toLowerCase().includes(valueLower)),
-        ) ??
-        addedMemories.find((m) => m.ownerUserId === pu.userId && m.tier === 'semantic');
+      const slotSuffix = `:${pu.slotKey.toLowerCase()}`;
+      const matchedSource = batchResolvedMemories.find((m) => {
+        if (m.ownerUserId !== pu.userId) return false;
+        const fkLower = (m.factKey ?? '').toLowerCase();
+        if (fkLower) {
+          return fkLower.endsWith(slotSuffix);
+        }
+        return valueLower.length >= 2 && m.content.toLowerCase().includes(valueLower);
+      });
+
+      if (!matchedSource) {
+        this.logger.debug('Conservatively deferring Dreaming profileUpdate without verifiable source memory', {
+          scopeKey: scope.scopeKey,
+          userId: pu.userId,
+          slotKey: pu.slotKey,
+        });
+        continue;
+      }
 
       this.profiles.upsertFact({
         scope,
@@ -669,7 +693,7 @@ export class DreamingWorker {
         displayName: pu.displayName,
         slotKey: pu.slotKey,
         value: pu.value,
-        sourceMemoryId: matchedSource?.id,
+        sourceMemoryId: matchedSource.id,
       });
       if (pu.interactionHabits && !detectSensitiveContent(pu.interactionHabits).hasSecret) {
         this.profiles.setInteractionHabits(scope, pu.userId, pu.displayName, pu.interactionHabits);

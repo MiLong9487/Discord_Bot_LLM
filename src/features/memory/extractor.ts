@@ -24,6 +24,9 @@ const SPECULATION_RE =
 const EXPLICIT_REMEMBER_RE =
   /(?:請幫我記住|幫我記住|幫我記一下|記一下|別忘了|記得喔|記得哦|請記住|remember that|please remember)\s*[:：，,]?\s*(.+)/i;
 
+const CHANNEL_BOUND_RE =
+  /(?:這個頻道|本頻道|此頻道|這個討論串|本討論串|此討論串|這串(?:裡面|專用|限定)?|僅限(?:本|這個)(?:頻道|討論串)|\bthis\s+(?:channel|thread)\b)/i;
+
 const CORRECTION_PREFIX_RE =
   /(?:其實我現在|我現在改|我改(?:吃|喝|用|玩|叫|住)|我已經不|以前說錯了|更正一下|修正一下|換成|不再喜歡|不愛喝|不愛吃)/i;
 
@@ -67,6 +70,7 @@ function resolvePersonalScope(
   scope: ConversationScope,
   category: MemoryCandidate['category'],
   ownerUserId: string,
+  channelBound = false,
 ): {
   targetScopeKey: string;
   targetScopeType: ConversationScope['scopeType'];
@@ -75,6 +79,7 @@ function resolvePersonalScope(
     tier: 'semantic',
     category,
     ownerUserId,
+    channelBound,
   });
 }
 
@@ -101,8 +106,9 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
   const relatedUsers = Array.from(
     new Set([input.authorId, ...(input.mentionedUserIds ?? [])]),
   );
-  const userScope = resolvePersonalScope(input.scope, 'fact', input.authorId);
-  const explicitScope = resolvePersonalScope(input.scope, 'explicit', input.authorId);
+  const isChannelBound = CHANNEL_BOUND_RE.test(raw);
+  const userScope = resolvePersonalScope(input.scope, 'fact', input.authorId, isChannelBound);
+  const explicitScope = resolvePersonalScope(input.scope, 'explicit', input.authorId, isChannelBound);
   const candidates: MemoryCandidate[] = [];
 
   // 1. Explicit user instruction to remember something
