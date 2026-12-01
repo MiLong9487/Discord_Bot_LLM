@@ -221,7 +221,7 @@ export class MemoryStore {
       }
 
       this.linkSources(newId, candidate.sourceMessageIds);
-      this.upsertFts(newId, candidate.targetScopeKey, content, candidate.topics);
+      this.upsertFts(newId, candidate.targetScopeKey, content, candidate.topics, { isNew: true });
 
       // 6. Sync structured User Profile slot if applicable
       if (candidate.profileSlot) {
@@ -938,8 +938,16 @@ export class MemoryStore {
     }
   }
 
-  private upsertFts(memoryId: string, scopeKey: string, content: string, topics: string[]): void {
-    this.deleteFts(memoryId);
+  private upsertFts(
+    memoryId: string,
+    scopeKey: string,
+    content: string,
+    topics: string[],
+    options?: { isNew?: boolean },
+  ): void {
+    if (!options?.isNew) {
+      this.deleteFts(memoryId);
+    }
     const topicsStr = topics.join(' ');
     this.db.sqlite
       .prepare('INSERT INTO memories_fts_trigram (memory_id, scope_key, content, topics) VALUES (?, ?, ?, ?)')

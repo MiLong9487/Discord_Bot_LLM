@@ -18,6 +18,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "bench:memory": "tsx benchmarks/memory/runOffline.ts",
+    "bench:memory:scale": "tsx benchmarks/memory/runScaleAndHoldout.ts",
     "bench:memory:live": "tsx benchmarks/memory/runLive.ts",
     "migrate": "tsx src/shared/db/cliMigrate.ts"
   },

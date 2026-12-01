@@ -626,7 +626,7 @@ export function buildOracleState(
     return { goldIdToMemoryIds };
 }
 
-function evaluateQueriesAgainstEnv(
+export function evaluateQueriesAgainstEnv(
     conditionName: string,
     env: IsolatedBenchEnv,
     dataset: MemoryBenchmarkDataset,

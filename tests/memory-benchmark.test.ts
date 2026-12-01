@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildDiscordMemoryBenchmarkDataset } from '../benchmarks/memory/dataset.js';
 import { runOfflineMemoryBenchmark } from '../benchmarks/memory/evaluator.js';
+import { runHoldoutAndScaleSuite } from '../benchmarks/memory/runScaleAndHoldout.js';
 import { ProviderUsageTracker } from '../benchmarks/memory/usageNormalizer.js';
 
 describe('Standalone Memory Intelligence Benchmark & Provider Usage Normalizer', () => {
@@ -123,5 +124,43 @@ describe('Standalone Memory Intelligence Benchmark & Provider Usage Normalizer',
         expect(summary.byProvider.antigravity!.totalCachedReadTokens).toBe(18_500);
         expect(summary.byProvider.antigravity!.totalOutputTokens).toBe(900);
         expect(summary.byProvider.codex!.totalUncachedInputTokens).toBe(5_500);
+    });
+
+    it('Independent Holdout Fixture & 1K Scale Stress preserve high recall, zero privacy/forget leaks, zero pure-irrelevant noise, and sub-100ms P95 latency', async () => {
+        const report = await runHoldoutAndScaleSuite({
+            tiers: [1000],
+            migrationRows: [1000],
+        });
+
+        // Holdout generalization (completely disjoint entities from Benchmark v1)
+        expect(report.holdout.e2eOffline.summary.forgetLeakRate).toBe(0);
+        expect(report.holdout.e2eOffline.summary.crossScopeLeakRate).toBe(0);
+        expect(report.holdout.e2eOffline.summary.expiredLeakRate).toBe(0);
+        expect(report.holdout.e2eOffline.noiseBreakdown.pureIrrelevantNoiseRate).toBe(0);
+
+        expect(report.holdout.oracleCore.summary.recallAt5).toBeGreaterThanOrEqual(0.95);
+        expect(report.holdout.oracleCore.summary.mrr).toBeGreaterThanOrEqual(0.9);
+        expect(report.holdout.oracleCore.summary.forgetLeakRate).toBe(0);
+        expect(report.holdout.oracleCore.summary.crossScopeLeakRate).toBe(0);
+        expect(report.holdout.oracleCore.noiseBreakdown.pureIrrelevantNoiseRate).toBe(0);
+
+        expect(report.holdout.oracleScale1k.summary.recallAt5).toBeGreaterThanOrEqual(0.95);
+        expect(report.holdout.oracleScale1k.summary.forgetLeakRate).toBe(0);
+        expect(report.holdout.oracleScale1k.summary.crossScopeLeakRate).toBe(0);
+        expect(report.holdout.oracleScale1k.noiseBreakdown.pureIrrelevantNoiseRate).toBe(0);
+        expect(report.holdout.oracleScale1k.summary.latencyP95Ms).toBeLessThan(100);
+
+        // 1K Benchmark v1 scale tier & Migration 006 backfill sanity
+        const tier1k = report.scaleTiers[0]!;
+        expect(tier1k.actualActiveMemories).toBeGreaterThanOrEqual(1000);
+        expect(tier1k.summary.recallAtTopK).toBeGreaterThanOrEqual(0.9);
+        expect(tier1k.summary.forgetLeakRate).toBe(0);
+        expect(tier1k.summary.crossScopeLeakRate).toBe(0);
+        expect(tier1k.noiseBreakdown.pureIrrelevantNoiseRate).toBe(0);
+        expect(tier1k.summary.latencyP95Ms).toBeLessThan(100);
+
+        const mig1k = report.migration006Costs[0]!;
+        expect(mig1k.cjkIndexRows).toBe(1000);
+        expect(mig1k.backfillMs).toBeLessThan(2000);
     });
 });
