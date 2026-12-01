@@ -279,6 +279,7 @@ export class CodexProvider implements AgentProvider {
               approvalPolicy: 'never',
               sandbox: 'read-only',
               excludeTurns: true,
+              ...(request.systemPrompt ? { developerInstructions: request.systemPrompt } : {}),
             },
             20_000,
           );
@@ -298,13 +299,19 @@ export class CodexProvider implements AgentProvider {
             sandbox: 'read-only',
             ephemeral: false,
             ...(model ? { model } : {}),
+            ...(request.systemPrompt ? { developerInstructions: request.systemPrompt } : {}),
           },
           20_000,
         )) as { thread?: { id?: string }; threadId?: string };
         threadId = started.thread?.id ?? started.threadId ?? '';
       }
 
-      const promptText = buildCombinedPrompt(request.systemPrompt, request.userPrompt, resumed);
+      const promptText = buildCombinedPrompt(
+        request.systemPrompt,
+        request.userPrompt,
+        resumed,
+        request.resumeSystemPrompt,
+      );
       const turnInput: Array<Record<string, unknown>> = [
         { type: 'text', text: promptText, text_elements: [] },
         ...tempImages.paths.map((imgPath) => ({ type: 'localImage', path: imgPath })),
@@ -358,6 +365,7 @@ export class CodexProvider implements AgentProvider {
       request.systemPrompt,
       request.userPrompt,
       Boolean(request.providerSessionId),
+      request.resumeSystemPrompt,
     );
 
     const args: string[] = request.providerSessionId

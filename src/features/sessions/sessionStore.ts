@@ -14,6 +14,7 @@ export interface SessionRecord {
   providerSessionId: string | null;
   model: string | null;
   effort: ReasoningEffort | null;
+  personaRevision: string;
   handoffSummary: string | null;
   needsHandoff: boolean;
   turnCount: number;
@@ -34,7 +35,7 @@ export class SessionStore {
 
   public getOrCreate(
     scope: ConversationScope,
-    defaults: { provider: ProviderId; model?: string; effort?: ReasoningEffort },
+    defaults: { provider: ProviderId; model?: string; effort?: ReasoningEffort; personaRevision?: string },
   ): SessionRecord {
     const existing = this.get(scope.scopeKey);
     if (existing) return existing;
@@ -43,8 +44,8 @@ export class SessionStore {
     this.db.sqlite
       .prepare(
         `INSERT INTO sessions
-         (scope_key, scope_type, guild_id, channel_id, thread_id, user_id, generation, active_provider, provider_session_id, model, effort, handoff_summary, needs_handoff, turn_count, last_active_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, ?, ?, NULL, 0, 0, ?, ?, ?)`,
+         (scope_key, scope_type, guild_id, channel_id, thread_id, user_id, generation, active_provider, provider_session_id, model, effort, persona_revision, handoff_summary, needs_handoff, turn_count, last_active_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
       )
       .run(
         scope.scopeKey,
@@ -56,6 +57,7 @@ export class SessionStore {
         defaults.provider,
         defaults.model ?? null,
         defaults.effort ?? null,
+        defaults.personaRevision ?? '',
         now,
         now,
         now,
@@ -70,6 +72,7 @@ export class SessionStore {
     providerSessionId: string;
     model?: string;
     effort?: ReasoningEffort;
+    personaRevision?: string;
     expectedGeneration?: number;
   }): { updated: boolean; session: SessionRecord | null } {
     const now = new Date().toISOString();
@@ -80,6 +83,7 @@ export class SessionStore {
                provider_session_id = ?,
                model = COALESCE(?, model),
                effort = COALESCE(?, effort),
+               persona_revision = COALESCE(?, persona_revision),
                needs_handoff = 0,
                handoff_summary = NULL,
                turn_count = turn_count + 1,
@@ -91,6 +95,7 @@ export class SessionStore {
                provider_session_id = ?,
                model = COALESCE(?, model),
                effort = COALESCE(?, effort),
+               persona_revision = COALESCE(?, persona_revision),
                needs_handoff = 0,
                handoff_summary = NULL,
                turn_count = turn_count + 1,
@@ -104,6 +109,7 @@ export class SessionStore {
             input.providerSessionId || null,
             input.model ?? null,
             input.effort ?? null,
+            input.personaRevision ?? null,
             now,
             now,
             input.scopeKey,
@@ -114,6 +120,7 @@ export class SessionStore {
             input.providerSessionId || null,
             input.model ?? null,
             input.effort ?? null,
+            input.personaRevision ?? null,
             now,
             now,
             input.scopeKey,
@@ -123,6 +130,70 @@ export class SessionStore {
       updated: Number(info.changes ?? 0) > 0,
       session: this.get(input.scopeKey),
     };
+  }
+
+  /**
+   * Invalidates all active provider sessions whose recorded persona revision differs from
+   * `currentRevision` (e.g. after `/persona reload`, `/persona set`, or restart with edited files).
+   * Preserves ALL long-term memories and marks `needs_handoff = 1` for seamless continuity.
+   */
+  public invalidateStalePersonaSessions(currentRevision: string): string[] {
+    const rows = this.db.sqlite
+      .prepare(
+        `SELECT scope_key FROM sessions
+         WHERE provider_session_id IS NOT NULL AND persona_revision != ?`,
+      )
+      .all(currentRevision) as Array<{ scope_key: string }>;
+    if (rows.length === 0) return [];
+    const now = new Date().toISOString();
+    this.db.sqlite
+      .prepare(
+        `UPDATE sessions
+         SET generation = generation + 1,
+             provider_session_id = NULL,
+             persona_revision = ?,
+             handoff_summary = NULL,
+             needs_handoff = 1,
+             updated_at = ?
+         WHERE provider_session_id IS NOT NULL AND persona_revision != ?`,
+      )
+      .run(currentRevision, now, currentRevision);
+    return rows.map((r) => String(r.scope_key));
+  }
+
+  /**
+   * Refreshes a single scope if its active provider session belongs to a stale persona revision.
+   * Returns the updated SessionRecord and whether the provider session was invalidated.
+   */
+  public syncScopePersonaRevision(
+    scopeKey: string,
+    currentRevision: string,
+  ): { session: SessionRecord | null; invalidated: boolean } {
+    const existing = this.get(scopeKey);
+    if (!existing) return { session: null, invalidated: false };
+    if (existing.personaRevision === currentRevision) {
+      return { session: existing, invalidated: false };
+    }
+    const now = new Date().toISOString();
+    if (existing.providerSessionId) {
+      this.db.sqlite
+        .prepare(
+          `UPDATE sessions
+           SET generation = generation + 1,
+               provider_session_id = NULL,
+               persona_revision = ?,
+               handoff_summary = NULL,
+               needs_handoff = 1,
+               updated_at = ?
+           WHERE scope_key = ?`,
+        )
+        .run(currentRevision, now, scopeKey);
+      return { session: this.get(scopeKey), invalidated: true };
+    }
+    this.db.sqlite
+      .prepare('UPDATE sessions SET persona_revision = ?, updated_at = ? WHERE scope_key = ?')
+      .run(currentRevision, now, scopeKey);
+    return { session: this.get(scopeKey), invalidated: false };
   }
 
   /**
@@ -276,6 +347,7 @@ function mapSessionRow(row: Record<string, unknown>): SessionRecord {
     providerSessionId: row.provider_session_id ? String(row.provider_session_id) : null,
     model: row.model ? String(row.model) : null,
     effort: row.effort ? (String(row.effort) as ReasoningEffort) : null,
+    personaRevision: typeof row.persona_revision === 'string' ? row.persona_revision : '',
     handoffSummary: row.handoff_summary ? String(row.handoff_summary) : null,
     needsHandoff: Number(row.needs_handoff) === 1,
     turnCount: Number(row.turn_count),

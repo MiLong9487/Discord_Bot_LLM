@@ -10,6 +10,7 @@ export {
     AntigravityProvider,
     buildAcpPromptBlocks,
     buildAgySettingsForTurn,
+    buildCombinedPrompt,
     type AcpPromptBlock,
 } from './antigravity.js';
 export { buildClaudeStreamJsonUserMessage, buildClaudeToolArgs, ClaudeCodeProvider } from './claude.js';

@@ -126,8 +126,8 @@ describe('Logging Conventions, Typed Errors, Secret Redaction & SQLite v1->v2 Mi
             // 2. Open with BotDatabase and run migrate()
             const db = new BotDatabase(dbPath);
             const applied = db.migrate();
-            expect(applied).toEqual([2, 3, 4]);
-            expect(db.getAppliedMigrationVersions()).toEqual([1, 2, 3, 4]);
+            expect(applied).toEqual([2, 3, 4, 5]);
+            expect(db.getAppliedMigrationVersions()).toEqual([1, 2, 3, 4, 5]);
             expect(db.checkFts5()).toBe(true);
 
             // 3. Existing v1 session row is completely intact
@@ -184,7 +184,7 @@ describe('Logging Conventions, Typed Errors, Secret Redaction & SQLite v1->v2 Mi
             legacy.close();
 
             const db = new BotDatabase(dbPath);
-            expect(db.migrate()).toEqual([3, 4]);
+            expect(db.migrate()).toEqual([3, 4, 5]);
             const cmdStore = new CommandOwnershipStore(db);
             const row = cmdStore.get('global', 'status');
             expect(row?.discordCommandId).toBe('legacy-cmd-1');

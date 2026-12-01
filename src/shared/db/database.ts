@@ -5,12 +5,14 @@ import { MIGRATION_001_INITIAL, type Migration } from './migrations/001_initial.
 import { MIGRATION_002_MULTI_BACKEND_OWNERSHIP } from './migrations/002_multi_backend_ownership.js';
 import { MIGRATION_003_COMMAND_OWNERSHIP_APP_ID } from './migrations/003_command_ownership_app_id.js';
 import { MIGRATION_004_MESSAGE_REPLY_SOURCES } from './migrations/004_message_reply_sources.js';
+import { MIGRATION_005_SESSION_PERSONA_REVISION } from './migrations/005_session_persona_revision.js';
 
 export const ALL_MIGRATIONS: readonly Migration[] = [
     MIGRATION_001_INITIAL,
     MIGRATION_002_MULTI_BACKEND_OWNERSHIP,
     MIGRATION_003_COMMAND_OWNERSHIP_APP_ID,
     MIGRATION_004_MESSAGE_REPLY_SOURCES,
+    MIGRATION_005_SESSION_PERSONA_REVISION,
 ];
 
 export class BotDatabase {

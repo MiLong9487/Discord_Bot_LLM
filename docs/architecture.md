@@ -26,7 +26,7 @@ src/
     multiBackend/                       指令所有權儲存、AI 訊息所有權儲存與非破壞性指令同步器（api.ts）
   shared/
     config/                             Zod 設定 Schema 與環境載入
-    db/                                 SQLite (node:sqlite + FTS5) 與版本化 Migrations（001–004）
+    db/                                 SQLite (node:sqlite + FTS5) 與版本化 Migrations（001–005）
     security/                           Scope 隔離守衛、統一 Scope Policy、SecretFilter、SSRF IP-Pinned HTTP、Prompt Injection 框、環境清洗、Process Group
     discord/                            BotCommand 契約、customId 命名空間、Interaction 錯誤分級、Scope 解析
     logging/                            Winston 輪替日誌、Typed Errors、URL/憑證去敏

@@ -101,6 +101,11 @@ export interface SendMessageRequest {
   scopeKey: string;
   providerSessionId?: string;
   systemPrompt: string;
+  /**
+   * Optional per-turn persona/instruction reminder for resumed sessions on CLI/ACP providers
+   * without a native system-instruction parameter (defaults to `systemPrompt` when omitted).
+   */
+  resumeSystemPrompt?: string;
   userPrompt: string;
   images?: ProviderImageInput[];
   media?: ProviderMediaInput[];

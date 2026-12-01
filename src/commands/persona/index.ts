@@ -1,5 +1,8 @@
 import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import type { ConversationService } from '../../features/chat/api.js';
+import type { MemoryRetriever } from '../../features/memory/api.js';
 import type { PersonaFileName, PersonaManager } from '../../features/persona/api.js';
+import type { SessionCoordinator, SessionStore } from '../../features/sessions/api.js';
 import type { AppConfig } from '../../shared/config/schema.js';
 import type { BotDatabase } from '../../shared/db/database.js';
 import type { CommandDefinition } from '../../shared/discord/command.js';
@@ -11,6 +14,27 @@ export interface PersonaCommandContext {
     readonly config: AppConfig;
     readonly db: BotDatabase;
     readonly persona: PersonaManager;
+    readonly sessions?: SessionStore;
+    readonly coordinator?: SessionCoordinator;
+    readonly retriever?: MemoryRetriever;
+    readonly conversation?: ConversationService;
+}
+
+function syncSessionsAfterPersonaChange(
+    ctx: PersonaCommandContext,
+    prevRevision: string,
+    nextRevision: string,
+): number {
+    if (prevRevision === nextRevision || !ctx.sessions) {
+        return 0;
+    }
+    const invalidatedScopes = ctx.sessions.invalidateStalePersonaSessions(nextRevision);
+    for (const sk of invalidatedScopes) {
+        ctx.coordinator?.cancelScope(sk);
+        ctx.conversation?.coalescer.clearScope(sk);
+        ctx.retriever?.ledger.clearScope(sk);
+    }
+    return invalidatedScopes.length;
 }
 
 export function executePersonaAction(
@@ -23,7 +47,7 @@ export function executePersonaAction(
     if (action === 'show') {
         const snap = ctx.persona.getSnapshot();
         return [
-            `**目前人格設定**（載入於 ${snap.loadedAt}）`,
+            `**目前人格設定**（版本 \`${snap.revision}\`，載入於 ${snap.loadedAt}）`,
             `### IDENTITY.md\n${snap.identity.slice(0, 450)}`,
             `### SOUL.md\n${snap.soul.slice(0, 450)}`,
             `### BEHAVIOR.md\n${snap.behavior.slice(0, 450)}`,
@@ -38,20 +62,44 @@ export function executePersonaAction(
     }
 
     if (action === 'reload') {
+        const prevRevision = ctx.persona.getSnapshot().revision;
         const snap = ctx.persona.reload();
-        return `已重新載入人格設定檔${snap.warnings.length > 0 ? `（警告：${snap.warnings.join('; ')}）` : '（無警告）'}。`;
+        const invalidatedCount = syncSessionsAfterPersonaChange(ctx, prevRevision, snap.revision);
+        const warningText = snap.warnings.length > 0 ? `（警告：${snap.warnings.join('; ')}）` : '（無警告）';
+        if (snap.revision === prevRevision) {
+            return `已檢查人格設定檔${warningText}；內容未變更（版本 \`${snap.revision}\`），既有對話 Session 維持不變。`;
+        }
+        ctx.db.recordAudit({
+            actorUserId: auth.userId,
+            action: 'persona_reload',
+            details: { prevRevision, nextRevision: snap.revision, invalidatedSessions: invalidatedCount },
+        });
+        const sessionNote =
+            invalidatedCount > 0
+                ? `已自動刷新 ${invalidatedCount} 個舊人格 Session（保留全部長期記憶並於下輪注入銜接摘要）。`
+                : '尚無受影響的活躍 Session。';
+        return `已重新載入人格設定檔（版本 \`${snap.revision}\`）${warningText}。${sessionNote}`;
     }
 
     if (!file || !content) {
         throw new UserActionError('請提供欲更新的人格檔案名稱（SOUL.md / IDENTITY.md / BEHAVIOR.md）與內容。');
     }
+    const prevRevision = ctx.persona.getSnapshot().revision;
     const snap = ctx.persona.updateFile(file, content);
+    const invalidatedCount = syncSessionsAfterPersonaChange(ctx, prevRevision, snap.revision);
     ctx.db.recordAudit({
         actorUserId: auth.userId,
         action: 'persona_update',
         targetId: file,
+        details: { prevRevision, nextRevision: snap.revision, invalidatedSessions: invalidatedCount },
     });
-    return `已更新 \`${file}\` 並重新載入${snap.warnings.length > 0 ? `（警告：${snap.warnings.join('; ')}）` : ''}。`;
+    const sessionNote =
+        snap.revision === prevRevision
+            ? '內容未實質變更，既有 Session 維持不變。'
+            : invalidatedCount > 0
+                ? `已自動刷新 ${invalidatedCount} 個舊人格 Session（保留全部長期記憶）。`
+                : '';
+    return `已更新 \`${file}\` 並重新載入（版本 \`${snap.revision}\`）${snap.warnings.length > 0 ? `（警告：${snap.warnings.join('; ')}）` : ''}。${sessionNote}`;
 }
 
 export const baseName = 'persona';

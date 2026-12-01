@@ -22,7 +22,7 @@ PRAGMA temp_store = MEMORY;
 
 1. `schema_migrations` — 版本化 Migration 追蹤
 2. `scope_settings` — Guild / Channel / Thread 層級設定（主動發言、冷卻、覆寫 Provider/Model）
-3. `sessions` — Discord Scope 對應之 Agent Provider Session 狀態與世代（`/reset`）
+3. `sessions` — Discord Scope 對應之 Agent Provider Session 狀態、世代（`/reset`）與人格內容版本（Migration `005`: `persona_revision`）
 4. `messages` — Conversation Archive（原始訊息歸檔，含保存期限與處理狀態）
 5. `memories` — 長期記憶主表（涵蓋 `episodic`、`semantic`、`self` 三大核心層）
 6. `memory_sources` — 記憶與原始訊息之血緣關聯表（支援精準級聯遺忘與去重）

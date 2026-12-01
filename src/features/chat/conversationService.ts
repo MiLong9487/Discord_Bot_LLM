@@ -345,11 +345,23 @@ export class ConversationService {
                 const sourceMessageIds = liveMessages.map(m => m.messageId);
 
                 const defaultProvider = this.deps.providerManager.getPrimaryProviderId();
-                const session = this.deps.sessions.getOrCreate(batch.scope, {
+                const personaRevision = this.deps.persona.getSnapshot().revision;
+                let session = this.deps.sessions.getOrCreate(batch.scope, {
                     provider: defaultProvider,
                     model: this.deps.providerManager.getDefaultModelFor(defaultProvider),
                     effort: this.deps.providerManager.getDefaultEffortFor(defaultProvider),
+                    personaRevision,
                 });
+                const personaSync = this.deps.sessions.syncScopePersonaRevision(
+                    batch.scope.scopeKey,
+                    personaRevision,
+                );
+                if (personaSync.session) {
+                    session = personaSync.session;
+                }
+                if (personaSync.invalidated) {
+                    this.deps.retriever.ledger.clearScope(batch.scope.scopeKey);
+                }
                 const turnGeneration = session.generation;
 
                 const participantIds = Array.from(new Set(liveMessages.map(m => m.authorId)));
@@ -388,13 +400,15 @@ export class ConversationService {
 
                 const meta = this.scopeMeta.get(batch.scope.scopeKey);
                 const nowMs = this.now();
-                const systemPrompt = this.deps.persona.buildSystemPrompt({
+                const promptOptions = {
                     webSearch: this.deps.config.tools.webSearch,
                     readLinks: this.deps.config.tools.readLinks,
                     readImages: this.deps.config.tools.readImages,
                     readAudio: this.deps.config.tools.readAudio,
                     readVideo: this.deps.config.tools.readVideo,
-                });
+                };
+                const systemPrompt = this.deps.persona.buildSystemPrompt(promptOptions);
+                const resumeSystemPrompt = this.deps.persona.buildResumePersonaPrompt(promptOptions);
 
                 let linkedPages: LinkedPageSummary[] = [];
                 if (this.deps.config.tools.readLinks) {
@@ -496,6 +510,7 @@ export class ConversationService {
                         scopeKey: batch.scope.scopeKey,
                         providerSessionId: session.providerSessionId ?? undefined,
                         systemPrompt,
+                        resumeSystemPrompt,
                         userPrompt: buildUserPrompt(activeRecalled),
                         images: loadedImages.length > 0 ? loadedImages : undefined,
                         media: loadedMedia.length > 0 ? loadedMedia : undefined,
@@ -521,7 +536,7 @@ export class ConversationService {
                     },
                 });
 
-                // Guard against stale completion if /reset, /provider, or /memory forget advanced session generation
+                // Guard against stale completion if /reset, /provider, /persona reload, or /memory forget advanced generation
                 if (signal.aborted || this.stopped) {
                     return { sentBubbles: [], silent: true };
                 }
@@ -530,6 +545,7 @@ export class ConversationService {
                     activeProvider: sendRes.provider,
                     providerSessionId: sendRes.providerSessionId,
                     model: sendRes.model,
+                    personaRevision,
                     expectedGeneration: turnGeneration,
                 });
                 if (!sessionUpdate.updated) {
@@ -671,11 +687,20 @@ export class ConversationService {
 
         return this.deps.coordinator.runExclusive(scope.scopeKey, async signal => {
             const defaultProvider = this.deps.providerManager.getPrimaryProviderId();
-            const session = this.deps.sessions.getOrCreate(scope, {
+            const personaRevision = this.deps.persona.getSnapshot().revision;
+            let session = this.deps.sessions.getOrCreate(scope, {
                 provider: defaultProvider,
                 model: this.deps.providerManager.getDefaultModelFor(defaultProvider),
                 effort: this.deps.providerManager.getDefaultEffortFor(defaultProvider),
+                personaRevision,
             });
+            const personaSync = this.deps.sessions.syncScopePersonaRevision(scope.scopeKey, personaRevision);
+            if (personaSync.session) {
+                session = personaSync.session;
+            }
+            if (personaSync.invalidated) {
+                this.deps.retriever.ledger.clearScope(scope.scopeKey);
+            }
             const turnGeneration = session.generation;
             const recent = this.deps.archive.getRecentByScope(scope.scopeKey, 10);
             if (recent.length === 0) return false;
@@ -709,29 +734,32 @@ export class ConversationService {
                     epistemicStatus: r.memory.epistemicStatus,
                     updatedAt: r.memory.updatedAt,
                 })),
+                handoffSummary: session.needsHandoff ? this.buildHandoffSummary(scope) : undefined,
                 recentContextLines: recent.map(m => `${m.authorName}: ${m.content.slice(0, 160)}`),
                 incomingMessages: [
                     {
                         messageId: 'proactive',
                         authorName: '系統提示',
                         authorId: 'system',
-                        content: '頻道安靜了一段時間，可視氣氛輕鬆接續先前的話題，若不適合則回覆 [SILENT]。',
+                        content: '頻道安靜了一段時間，若適合延續先前脈絡或開啟話題請依既有人格回應，否則回覆 [SILENT]。',
                     },
                 ],
             });
 
+            const proactivePromptOpts = {
+                webSearch: false,
+                readLinks: this.deps.config.tools.readLinks,
+                readImages: this.deps.config.tools.readImages,
+                readAudio: this.deps.config.tools.readAudio,
+                readVideo: this.deps.config.tools.readVideo,
+            };
             const res = await this.deps.providerManager.sendWithFallback({
                 preferredProvider: session.activeProvider,
                 request: {
                     scopeKey: scope.scopeKey,
                     providerSessionId: session.providerSessionId ?? undefined,
-                    systemPrompt: this.deps.persona.buildSystemPrompt({
-                        webSearch: this.deps.config.tools.webSearch,
-                        readLinks: this.deps.config.tools.readLinks,
-                        readImages: this.deps.config.tools.readImages,
-                        readAudio: this.deps.config.tools.readAudio,
-                        readVideo: this.deps.config.tools.readVideo,
-                    }),
+                    systemPrompt: this.deps.persona.buildSystemPrompt(proactivePromptOpts),
+                    resumeSystemPrompt: this.deps.persona.buildResumePersonaPrompt(proactivePromptOpts),
                     userPrompt,
                     model: session.model ?? this.deps.providerManager.getDefaultModelFor(session.activeProvider),
                     effort: session.effort ?? this.deps.providerManager.getDefaultEffortFor(session.activeProvider),
@@ -747,6 +775,7 @@ export class ConversationService {
                 activeProvider: res.provider,
                 providerSessionId: res.providerSessionId,
                 model: res.model,
+                personaRevision,
                 expectedGeneration: turnGeneration,
             });
             if (!sessionUpdate.updated) return false;

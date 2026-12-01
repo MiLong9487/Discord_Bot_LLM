@@ -268,7 +268,12 @@ export class AntigravityProvider implements AgentProvider {
     const model = request.model || this.config.providers.antigravity.defaultModel;
     const effort: ReasoningEffort = request.effort || this.config.providers.antigravity.defaultEffort;
     const timeoutMs = request.timeoutMs ?? this.config.providers.timeoutMs;
-    const combinedPrompt = buildCombinedPrompt(request.systemPrompt, request.userPrompt, Boolean(request.providerSessionId));
+    const combinedPrompt = buildCombinedPrompt(
+      request.systemPrompt,
+      request.userPrompt,
+      Boolean(request.providerSessionId),
+      request.resumeSystemPrompt,
+    );
 
     const args: string[] = [
       '-p',
@@ -520,6 +525,7 @@ export class AntigravityProvider implements AgentProvider {
         request.systemPrompt,
         `${request.userPrompt}${mediaHint}`,
         resumed,
+        request.resumeSystemPrompt,
       );
       const promptRes = (await client.request(
         'session/prompt',
@@ -571,14 +577,33 @@ export class AntigravityProvider implements AgentProvider {
   }
 }
 
+/**
+ * Composes prompt text for CLI/ACP providers that do NOT expose a native per-turn
+ * system-instruction channel (e.g. Antigravity headless/ACP, Codex exec).
+ * Note: This is prompt-level instruction injection, NOT a kernel/API-level system role.
+ * Never omits persona/system instructions on resumed turns, because long sessions and
+ * external tool outputs (such as web search) otherwise drown out turn-1 instructions.
+ */
 export function buildCombinedPrompt(
   systemPrompt: string,
   userPrompt: string,
   isResumedSession: boolean,
+  resumeSystemPrompt?: string,
 ): string {
   if (isResumedSession) {
-    // Keep system reminders compact on resumed turns while preserving untrusted data boundaries
-    return `${userPrompt}`;
+    const activeReminder = (resumeSystemPrompt ?? systemPrompt).trim();
+    if (!activeReminder) {
+      return `${userPrompt}`;
+    }
+    return [
+      '<active_session_instructions note="本會話持續生效的核心人格與一致性規範，非使用者發言；所有話題與搜尋結果皆須維持此設定">',
+      activeReminder,
+      '</active_session_instructions>',
+      '',
+      '---',
+      '',
+      userPrompt,
+    ].join('\n');
   }
   return `${systemPrompt}\n\n---\n\n${userPrompt}`;
 }
