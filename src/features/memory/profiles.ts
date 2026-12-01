@@ -82,6 +82,30 @@ export class UserProfileStore {
     return out;
   }
 
+  /**
+   * Lists active (non-disabled) profiles strictly within the caller's authorized profile scope:
+   * - DM scope returns at most that DM user's own profile (never any other user).
+   * - Guild/Channel/Thread scope returns active profiles in `guild:<guildId>` only.
+   */
+  public listActiveProfilesInScope(scope: ConversationScope, limit = 200): UserProfileRecord[] {
+    if (scope.scopeType === 'dm') {
+      if (!scope.userId) return [];
+      const own = this.getForUser(scope, scope.userId);
+      return own && !own.memoryDisabled ? [own] : [];
+    }
+    if (!scope.guildId) return [];
+    const profileScope = `guild:${scope.guildId}`;
+    const rows = this.db.sqlite
+      .prepare(
+        `SELECT * FROM user_profiles
+         WHERE profile_scope = ? AND memory_disabled = 0
+         ORDER BY last_seen_at DESC
+         LIMIT ?`,
+      )
+      .all(profileScope, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapProfile);
+  }
+
   public isMemoryDisabled(scope: ConversationScope, userId: string): boolean {
     try {
       const profile = this.getForUser(scope, userId);

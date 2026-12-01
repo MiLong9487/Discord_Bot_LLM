@@ -135,6 +135,7 @@ export async function routeIncomingDiscordMessage(
         repliesToBot: triggers.repliesToOwnedAi,
         suppressImplicitTrigger: triggers.suppressImplicitTrigger,
         mentionedUserIds,
+        botUserId: botId,
         replyToMessageId,
         replyToSummary,
         imageAttachments: imageAttachments.length > 0 ? imageAttachments : undefined,

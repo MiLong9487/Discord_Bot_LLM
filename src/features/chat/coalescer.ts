@@ -8,6 +8,8 @@ export interface QueuedMessage {
   authorId: string;
   authorName: string;
   content: string;
+  mentionedUserIds?: string[];
+  botUserId?: string;
   atMs: number;
   anchorSeq: number;
   replyToSummary?: string;

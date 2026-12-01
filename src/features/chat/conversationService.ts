@@ -4,6 +4,7 @@ import type { ConversationScope, HostnameLookupFn } from '../../shared/security/
 import type { DreamingWorker } from '../dreaming/api.js';
 import {
     extractMemoryCandidates,
+    resolveQueryTargetUsers,
     type MemoryRetriever,
     type MemoryStore,
     type UserProfileStore,
@@ -52,6 +53,7 @@ export interface OutboundReplyAdapter {
 export interface IncomingMessageContext extends IncomingChatEvent {
     guildName?: string;
     channelName?: string;
+    botUserId?: string;
     replyToMessageId?: string;
     replyToSummary?: string;
     imageAttachments?: ImageAttachmentRef[];
@@ -294,6 +296,8 @@ export class ConversationService {
             authorId: ctx.authorId,
             authorName: ctx.authorName,
             content,
+            mentionedUserIds: ctx.mentionedUserIds,
+            botUserId: ctx.botUserId,
             atMs: ctx.nowMs,
             anchorSeq: seqState.anchorSeq,
             replyToSummary: ctx.replyToSummary,
@@ -364,8 +368,24 @@ export class ConversationService {
                 }
                 const turnGeneration = session.generation;
 
-                const participantIds = Array.from(new Set(liveMessages.map(m => m.authorId)));
+                const askerIds = Array.from(new Set(liveMessages.map(m => m.authorId)));
+                const mentionedIds = Array.from(
+                    new Set(liveMessages.flatMap(m => m.mentionedUserIds ?? [])),
+                );
+                const botUserId =
+                    liveMessages.find(m => m.botUserId)?.botUserId ??
+                    (this.deps.config.discord.clientId || undefined);
                 const queryText = liveMessages.map(m => m.content).join('\n');
+                const profilesInScope = this.deps.profiles.listActiveProfilesInScope(batch.scope);
+                const targetResolution = resolveQueryTargetUsers({
+                    queryText,
+                    scope: batch.scope,
+                    askerUserIds: askerIds,
+                    mentionedUserIds: mentionedIds,
+                    botUserId,
+                    profilesInScope,
+                });
+
                 const ledger = this.deps.chatter.getOrCreate(batch.scope.scopeKey);
                 const recent = this.deps.archive.getRecentByScope(
                     batch.scope.scopeKey,
@@ -380,7 +400,11 @@ export class ConversationService {
                 const recallBaseOptions = {
                     scope: batch.scope,
                     queryText,
-                    participantUserIds: participantIds,
+                    participantUserIds: askerIds,
+                    askerUserIds: askerIds,
+                    targetUserIds: targetResolution.targetUserIds,
+                    mentionedUserIds: mentionedIds,
+                    botUserId,
                     activeTopics: ledger.activeTopic ? [ledger.activeTopic] : [],
                     excludeMessageIds: recentAmbient.map(m => m.discordMessageId),
                     sessionGeneration: turnGeneration,
@@ -393,7 +417,26 @@ export class ConversationService {
                 });
                 let switchedOrRefreshed = false;
 
-                const profiles = this.deps.profiles.getProfilesForUsers(batch.scope, participantIds);
+                // Inject User Profiles strictly by query relevance & scope authorization:
+                // prefer explicitly targeted users (capped at 4), avoiding dumping unrelated asker profiles.
+                const relevantProfileUserIds =
+                    targetResolution.targetUserIds.length > 0
+                        ? targetResolution.targetUserIds.slice(0, 4)
+                        : activeRecalled.length > 0
+                            ? Array.from(
+                                  new Set(
+                                      activeRecalled
+                                          .map(r => r.memory.ownerUserId)
+                                          .filter((u): u is string => Boolean(u)),
+                                  ),
+                              ).slice(0, 3)
+                            : batch.scope.scopeType === 'dm'
+                                ? askerIds.slice(0, 1)
+                                : [];
+                const profiles =
+                    relevantProfileUserIds.length > 0
+                        ? this.deps.profiles.getProfilesForUsers(batch.scope, relevantProfileUserIds)
+                        : [];
                 const handoffSummary = session.needsHandoff
                     ? session.handoffSummary || this.buildHandoffSummary(batch.scope)
                     : undefined;

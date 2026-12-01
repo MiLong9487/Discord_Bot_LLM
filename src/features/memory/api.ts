@@ -17,6 +17,11 @@ export {
     type IngestResult,
 } from './store.js';
 export {
+    resolveQueryTargetUsers,
+    type QueryTargetResolution,
+    type QueryTargetResolutionInput,
+} from './targetResolver.js';
+export {
     extractBigramsAndTokens,
     MemoryRetriever,
     RecallLedger,

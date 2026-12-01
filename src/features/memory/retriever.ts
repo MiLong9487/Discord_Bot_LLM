@@ -4,12 +4,22 @@ import { resolveReadableScopes, type ConversationScope } from '../../shared/secu
 import { extractTopics } from './extractor.js';
 import type { UserProfileStore } from './profiles.js';
 import { mapMemoryRow, type MemoryStore } from './store.js';
+import { resolveQueryTargetUsers } from './targetResolver.js';
 import type { MemoryRecord, RetrievedMemory } from './types.js';
 
 export interface RecallOptions {
   scope: ConversationScope;
   queryText: string;
+  /** Legacy caller field; treated as `askerUserIds` when `askerUserIds` is omitted. */
   participantUserIds?: string[];
+  /** Speakers who sent the incoming message(s) — NOT automatically treated as queried subjects! */
+  askerUserIds?: string[];
+  /** Explicit queried target user IDs; auto-resolved from queryText/mentions/scope profiles when omitted. */
+  targetUserIds?: string[];
+  /** Discord mentioned user IDs on the incoming message(s) (bot self-mentions are excluded automatically). */
+  mentionedUserIds?: string[];
+  /** Bot's own user ID so `<@botId>` is never misclassified as a human query target. */
+  botUserId?: string;
   activeTopics?: string[];
   excludeMessageIds?: string[];
   topK?: number;
@@ -87,6 +97,129 @@ export class RecallLedger {
       }
     }
   }
+}
+
+const FUNCTIONAL_STOP_TOKENS = new Set<string>([
+  // Universal Chinese conversational glue / question particles (non-domain, non-entity)
+  '什麼', '怎麼', '是不', '不是', '有沒', '沒有', '可以', '這個', '那個', '大家',
+  '一下', '真的', '應該', '已經', '現在', '之前', '最近', '今天', '昨天', '明天',
+  '如果', '因為', '所以', '但是', '還是', '或者', '知道', '覺得', '請問', '哈哈',
+  '呵呵', '早安', '晚安', '午安', '來著', '多少', '哪個', '哪種', '哪些', '哪裡',
+  '幾號', '幾月', '時候', '一個', '一樣', '一起', '我們', '你們', '他們', '她們',
+  '平常', '上次', '之後', '後來', '好像', '可能', '大概', '其實', '對了', '幫我',
+  '記得', '印象', '紀錄', '記錄', '還有', '還在', '不要', '不會', '會不', '突然',
+  '嗎', '呢', '啊', '喔', '哦', '吧', '啦', '的', '了', '在', '是', '有', '都',
+  '就', '也', '跟', '和', '與', '把', '被', '讓', '對', '給', '從', '到', '去',
+  '來', '很', '超', '最', '太', '好', '不', '我', '你', '他', '她', '它', '誰',
+  // Universal English stop words
+  'the', 'and', 'for', 'are', 'was', 'were', 'this', 'that', 'with', 'from',
+  'what', 'who', 'where', 'when', 'how', 'does', 'did', 'about', 'your', 'you',
+  'has', 'have', 'had', 'not', 'but', 'can', 'will', 'still', 'just', 'now',
+  'really', 'know', 'remember', 'mention',
+]);
+
+const ATTRIBUTE_INTENT_RULES: ReadonlyArray<{
+  queryRe: RegExp;
+  matchesMemory: (mem: MemoryRecord) => boolean;
+}> = [
+  {
+    queryRe: /(?:住哪|住在|哪個城市|搬到|搬去|居住|所在地|\bwhere\b.*\blive\b|\bcity\b)/i,
+    matchesMemory: (m) =>
+      Boolean(m.factKey?.endsWith(':location')) ||
+      m.topics.includes('location') ||
+      /(?:住在|搬到|搬去|居住)/.test(m.content),
+  },
+  {
+    queryRe: /(?:職業|工作|做什麼|上班|轉職|\bjob\b|\bwork\b|\boccupation\b)/i,
+    matchesMemory: (m) =>
+      Boolean(m.factKey?.endsWith(':occupation')) ||
+      m.topics.includes('occupation') ||
+      /(?:工程師|架構師|設計|經理|工作|轉職|職業|PM\b)/i.test(m.content),
+  },
+  {
+    queryRe: /(?:寵物|養了|養什麼|養的|\bpet\b|\bcat\b|\bdog\b|貓|狗|犬)/i,
+    matchesMemory: (m) =>
+      Boolean(m.factKey?.endsWith(':pet')) ||
+      m.topics.includes('寵物') ||
+      /(?:養了|有養|寵物|貓|狗)/.test(m.content),
+  },
+  {
+    queryRe: /(?:生日|幾月幾號|\bbirthday\b)/i,
+    matchesMemory: (m) =>
+      Boolean(m.factKey?.endsWith(':birthday')) || m.topics.includes('birthday') || m.content.includes('生日'),
+  },
+  {
+    queryRe: /(?:愛喝|喝什麼|飲料|咖啡|茶|\bdrink\b|\bcoffee\b|\btea\b)/i,
+    matchesMemory: (m) =>
+      Boolean(m.factKey?.includes(':pref:drink')) || m.topics.includes('飲料'),
+  },
+  {
+    queryRe: /(?:愛吃|吃什麼|不吃|討厭吃|配料|料理|食物|麵食|過敏|\bfood\b|\beat\b|\ballerg)/i,
+    matchesMemory: (m) =>
+      Boolean(m.factKey?.includes(':pref:food') || m.factKey?.includes(':allergy')) ||
+      m.topics.includes('美食') ||
+      m.topics.includes('過敏'),
+  },
+  {
+    queryRe: /(?:玩什麼|遊戲|排位|\bgame\b|\bplay\b)/i,
+    matchesMemory: (m) =>
+      Boolean(m.factKey?.includes(':pref:game')) || m.topics.includes('遊戲'),
+  },
+  {
+    queryRe: /(?:編輯器|寫程式|開發工具|專案|\beditor\b|\bide\b|\bcode\b)/i,
+    matchesMemory: (m) =>
+      m.topics.includes('技術與工作') || Boolean(m.factKey?.includes(':pref:editor')),
+  },
+  {
+    queryRe: /(?:行程|計畫|安排|進度|要去|活動|約好|\bplan\b|\bschedule\b|\btrip\b)/i,
+    matchesMemory: (m) => m.category === 'commitment' || m.category === 'event',
+  },
+  {
+    queryRe: /(?:討厭|不喜歡|最愛|喜歡|偏好|\blike\b|\bprefer\b|\bhate\b)/i,
+    matchesMemory: (m) => m.category === 'preference',
+  },
+];
+
+function stripPersonSurfacesForContent(queryText: string, matchedPersonTokens: readonly string[]): string {
+  let out = queryText.replace(/<@!?[A-Za-z0-9_-]{2,32}>/g, ' ');
+  for (const surface of matchedPersonTokens) {
+    if (!surface) continue;
+    const escaped = surface.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(escaped, 'gi'), ' ');
+  }
+  return out;
+}
+
+function extractContentTokens(text: string): Set<string> {
+  const raw = extractBigramsAndTokens(text);
+  const filtered = new Set<string>();
+  for (const token of raw) {
+    if (FUNCTIONAL_STOP_TOKENS.has(token)) continue;
+    // Skip single CJK characters unless they come from a standalone 1-char noun segment (already guarded by stop set)
+    if (token.length === 1 && /^[\u4e00-\u9fff]$/.test(token)) {
+      // Retain meaningful standalone 1-char content tokens (e.g. 貓, 狗, 茶, 辣) only if not stop
+      if (['貓', '狗', '犬', '茶', '酒', '辣', '魚', '蝦', '牛', '豬'].includes(token)) {
+        filtered.add(token);
+      }
+      continue;
+    }
+    filtered.add(token);
+  }
+  // Also retain a small set of high-signal single-character CJK entity nouns embedded inside clauses
+  // (e.g. "養的貓" -> "貓", "買的狗" -> "狗") so 1-char nouns still connect cleanly.
+  for (const ch of ['貓', '狗', '犬', '茶', '酒']) {
+    if (text.includes(ch)) filtered.add(ch);
+  }
+  return filtered;
+}
+
+function matchesAttributeIntent(queryText: string, mem: MemoryRecord): boolean {
+  for (const rule of ATTRIBUTE_INTENT_RULES) {
+    if (rule.queryRe.test(queryText) && rule.matchesMemory(mem)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function extractBigramsAndTokens(text: string): Set<string> {
@@ -168,16 +301,48 @@ export class MemoryRetriever {
     const topK = options.topK ?? this.defaults.topK;
     const budgetChars = options.budgetChars ?? this.defaults.budgetChars;
     const minScore = options.minRelevanceScore ?? this.defaults.minRelevanceScore;
-    const participantSet = new Set(options.participantUserIds ?? []);
+
+    // Resolve queried target user(s) strictly within authorized scope profiles, separating asker vs target!
+    const profilesInScope = this.profiles.listActiveProfilesInScope(options.scope);
+    const targetResolution = resolveQueryTargetUsers({
+      queryText: options.queryText,
+      scope: options.scope,
+      askerUserIds: options.askerUserIds ?? options.participantUserIds,
+      mentionedUserIds: options.mentionedUserIds,
+      explicitTargetUserIds: options.targetUserIds,
+      botUserId: options.botUserId,
+      profilesInScope,
+    });
+    const targetSet = new Set(targetResolution.targetUserIds);
+    const ambiguousSet = new Set(targetResolution.ambiguousUserIds);
+    const askerSet = new Set(targetResolution.askerUserIds);
+
+    // Collect known display names / aliases for unambiguous target users so third-person memories
+    // mentioning a target user by name (even if owned by another speaker) are NEVER excluded.
+    const targetNameSurfaces: string[] = [];
+    if (targetSet.size > 0) {
+      for (const p of profilesInScope) {
+        if (!targetSet.has(p.userId)) continue;
+        if (p.displayName.trim().length >= 2) targetNameSurfaces.push(p.displayName.trim().toLowerCase());
+        for (const a of p.aliases) {
+          if (a.trim().length >= 2) targetNameSurfaces.push(a.trim().toLowerCase());
+        }
+      }
+    }
+
+    const contentOnlyQuery = stripPersonSurfacesForContent(
+      targetResolution.cleanedQueryText,
+      targetResolution.matchedPersonTokens,
+    );
     const queryTopics = new Set([
       ...(options.activeTopics ?? []),
-      ...extractTopics(options.queryText),
+      ...extractTopics(contentOnlyQuery),
     ]);
     const excludeMsgSet = new Set(options.excludeMessageIds ?? []);
 
     // Step 1: Collect candidate IDs + FTS5 BM25 scores strictly within allowedScopes
     const ftsScores = new Map<string, number>();
-    const { trigramTerms, unicodeTerms } = buildFtsQueries(options.queryText);
+    const { trigramTerms, unicodeTerms } = buildFtsQueries(contentOnlyQuery);
 
     if (trigramTerms.length > 0) {
       const ftsMatch = trigramTerms.map(escapeFtsPhrase).join(' OR ');
@@ -268,7 +433,7 @@ export class MemoryRetriever {
       }
     }
 
-    const queryTokens = extractBigramsAndTokens(options.queryText);
+    const contentQueryTokens = extractContentTokens(contentOnlyQuery);
     const scored: RetrievedMemory[] = [];
 
     for (const mem of byId.values()) {
@@ -286,19 +451,61 @@ export class MemoryRetriever {
         continue;
       }
 
-      const memTokens = extractBigramsAndTokens(`${mem.content} ${mem.topics.join(' ')}`);
-      const lexicalOverlap = computeOverlap(queryTokens, memTokens);
+      const memContentTokens = extractContentTokens(`${mem.content} ${mem.topics.join(' ')}`);
+      const lexicalOverlap = computeOverlap(contentQueryTokens, memContentTokens);
       const ftsScore = ftsScores.get(mem.id) ?? 0;
 
-      const keyword = Math.min(1, Math.max(ftsScore, lexicalOverlap));
+      // Guard against FTS matching solely on stop/glue text with zero substantive content token overlap
+      const substantiveFts = lexicalOverlap > 0 ? ftsScore : ftsScore * 0.4;
+      const keyword = Math.min(1, Math.max(substantiveFts, lexicalOverlap));
 
-      const personHit =
-        (mem.ownerUserId && participantSet.has(mem.ownerUserId)) ||
-        mem.relatedUserIds.some((u) => participantSet.has(u));
-      const person = personHit ? 1.0 : 0.0;
+      const lowerMemContent = mem.content.toLowerCase();
+      const mentionsTargetByName =
+        targetNameSurfaces.length > 0 && targetNameSurfaces.some((s) => lowerMemContent.includes(s));
+      const targetPersonHit =
+        (mem.ownerUserId !== null && targetSet.has(mem.ownerUserId)) ||
+        mem.relatedUserIds.some((u) => targetSet.has(u)) ||
+        mentionsTargetByName;
+      const ambiguousPersonHit =
+        (mem.ownerUserId !== null && ambiguousSet.has(mem.ownerUserId)) ||
+        mem.relatedUserIds.some((u) => ambiguousSet.has(u));
+      const askerHit =
+        (mem.ownerUserId !== null && askerSet.has(mem.ownerUserId)) ||
+        mem.relatedUserIds.some((u) => askerSet.has(u));
+      const isOtherPersonMemory =
+        targetSet.size > 0 && Boolean(mem.ownerUserId) && !targetPersonHit;
+
+      // When the query unambiguously asks about specific target user(s), exclude another user's
+      // personal memory that neither belongs to nor mentions the queried target(s).
+      if (isOtherPersonMemory) {
+        continue;
+      }
 
       const topicHit = mem.topics.some((t) => queryTopics.has(t));
-      const topic = topicHit ? 1.0 : 0.0;
+      const attributeHit = matchesAttributeIntent(contentOnlyQuery, mem);
+      const hasStrongContentHit = lexicalOverlap >= 0.12 || (ftsScore >= 0.55 && lexicalOverlap > 0);
+      const hasTargetPersonSignal =
+        targetPersonHit &&
+        (hasStrongContentHit ||
+          topicHit ||
+          attributeHit ||
+          (targetResolution.hasRetrospectiveCue && contentQueryTokens.size <= 3));
+      const hasAmbiguousPersonSignal = ambiguousPersonHit && (hasStrongContentHit || topicHit || attributeHit);
+
+      // Stage A — Decoupled Eligibility Gate:
+      // Neither `explicit`, `importance`, `recency`, nor unrelated `asker` presence may bypass query relevance!
+      const isEligible = hasStrongContentHit || hasTargetPersonSignal || hasAmbiguousPersonSignal;
+      if (!isEligible) continue;
+
+      // Stage B — Multi-factor Ranking Score (ONLY among eligible candidates!)
+      const person = targetPersonHit
+        ? 1.0
+        : ambiguousPersonHit
+          ? 0.45
+          : targetSet.size === 0 && askerHit
+            ? 0.25
+            : 0.0;
+      const topic = topicHit || attributeHit ? 1.0 : 0.0;
 
       const ageDays = Math.max(0, (nowMs - Date.parse(mem.updatedAt)) / 86_400_000);
       const recency =
@@ -313,21 +520,21 @@ export class MemoryRetriever {
               ? 0.75
               : 1.0;
 
+      const personMismatchPenalty = isOtherPersonMemory ? 0.5 : 1.0;
+
       // Multi-factor weighted score (normalized to ~[0, 1])
       const rawScore =
-        0.30 * keyword +
+        0.28 * keyword +
         0.18 * lexicalOverlap +
-        0.16 * person +
-        0.10 * topic +
-        0.10 * recency +
-        0.10 * mem.importance +
-        0.06 * mem.confidence;
+        0.22 * person +
+        0.09 * topic +
+        0.08 * recency +
+        0.08 * mem.importance +
+        0.05 * mem.confidence +
+        (mem.epistemicStatus === 'explicit' ? 0.02 : 0.0);
 
-      const finalScore = rawScore * epistemicPenalty;
+      const finalScore = rawScore * epistemicPenalty * personMismatchPenalty;
 
-      // Relevance gate: require at least a signal (keyword/person/topic) OR high-importance explicit memory
-      const hasTopicalSignal = keyword > 0.05 || topic > 0 || (person > 0 && mem.importance >= 0.7);
-      if (!hasTopicalSignal && mem.epistemicStatus !== 'explicit') continue;
       if (finalScore < minScore) continue;
 
       scored.push({

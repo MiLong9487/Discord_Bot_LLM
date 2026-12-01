@@ -3,6 +3,7 @@ import {
     extractMemoryCandidates,
     hashNormalized,
     resolveMemoryTargetScope,
+    resolveQueryTargetUsers,
 } from '../src/features/memory/api.js';
 import { MockProvider } from '../src/features/providers/api.js';
 import {
@@ -10,7 +11,7 @@ import {
     makeDmScope,
     makeThreadScope,
 } from '../src/shared/security/scope.js';
-import { createTestHarness } from './helpers.js';
+import { createMemoryAdapter, createTestHarness } from './helpers.js';
 
 describe('v0.4 P0-A: Dreaming Scope Unification, Legacy Duplicate Forget, InvalidateIds, Authorized Merges & Profile Lineage', () => {
     it('resolveMemoryTargetScope unifies Online Extraction and Dreaming without elevating DM, unowned, or channel-bound explicit items', () => {
@@ -528,6 +529,237 @@ describe('v0.4 P0-A: Dreaming Scope Unification, Legacy Duplicate Forget, Invali
         const r2 = await pending;
         expect(r2.status).toBe('skipped');
         expect(r2.errorMessage).toBe('cancelled_or_stopped');
+
+        await h.cleanup();
+    });
+});
+
+describe('v0.4 P0-B: Eligibility/Ranking Separation, Target Person Resolution & Relevant Profile Injection', () => {
+    it('Returns empty results for unrelated trivia/chatter even when speaker has explicit high-importance memories', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p0b', 'c-1');
+        h.runtime.profiles.touchUser(scope, 'u-alice', 'Alice');
+        h.runtime.memoryStore.addExplicitMemory({
+            scope,
+            actorUserId: 'u-alice',
+            actorName: 'Alice',
+            content: 'Alice 明確要求記住：每週五晚上去健身房重訓',
+            topics: ['健身'],
+        });
+        h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: 'Alice：超愛喝衣索比亞水洗咖啡',
+            targetScopeKey: 'guild:g-p0b',
+            targetScopeType: 'guild',
+            guildId: 'g-p0b',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['飲料'],
+            sourceMessageIds: ['m-1'],
+            epistemicStatus: 'confirmed',
+            importance: 0.85,
+            confidence: 0.9,
+        });
+
+        const trivia = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '欸大家知道光速每秒大概幾公里嗎？',
+            askerUserIds: ['u-alice'],
+            useDeltaLedger: false,
+        });
+        expect(trivia).toHaveLength(0);
+
+        const weather = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '今天下午會不會突然下大雨，好懶得出門',
+            askerUserIds: ['u-alice'],
+            useDeltaLedger: false,
+        });
+        expect(weather).toHaveLength(0);
+
+        await h.cleanup();
+    });
+
+    it('Resolves target users via displayName/alias/@mention, excludes bot self-mention, guards ambiguous aliases, and prevents asker bias', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p0b2', 'c-1');
+        const dmAlice = makeDmScope('u-alice');
+
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-alice',
+            displayName: '愛麗絲',
+            slotKey: 'pref:drink',
+            value: '冰美式',
+        });
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-bob',
+            displayName: '鮑伯',
+            slotKey: 'nickname',
+            value: '阿鮑',
+        });
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-bob',
+            displayName: '鮑伯',
+            slotKey: 'pref:drink',
+            value: '焙茶拿鐵',
+        });
+        // Two distinct users sharing an ambiguous alias "小王"
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-w1',
+            displayName: '王大明',
+            slotKey: 'nickname',
+            value: '小王',
+        });
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-w2',
+            displayName: '王志豪',
+            slotKey: 'nickname',
+            value: '小王',
+        });
+
+        // Bot mention MUST be ignored; alias "阿鮑" resolves unambiguously to u-bob (NOT asker u-alice!)
+        const guildProfiles = h.runtime.profiles.listActiveProfilesInScope(scope);
+        const resBob = resolveQueryTargetUsers({
+            queryText: '<@999999999> 阿鮑平常愛喝什麼飲料？',
+            scope,
+            askerUserIds: ['u-alice'],
+            mentionedUserIds: ['999999999'],
+            botUserId: '999999999',
+            profilesInScope: guildProfiles,
+        });
+        expect(resBob.targetUserIds).toEqual(['u-bob']);
+        expect(resBob.ambiguousUserIds).toEqual([]);
+
+        // Ambiguous alias "小王" MUST NOT collapse to one user or merge profiles
+        const resAmb = resolveQueryTargetUsers({
+            queryText: '小王今天有來嗎？',
+            scope,
+            askerUserIds: ['u-alice'],
+            profilesInScope: guildProfiles,
+        });
+        expect(resAmb.targetUserIds).toEqual([]);
+        expect(resAmb.ambiguousUserIds.sort()).toEqual(['u-w1', 'u-w2']);
+
+        // DM profile listing MUST strictly isolate to DM user only (never sees guild members!)
+        const dmProfiles = h.runtime.profiles.listActiveProfilesInScope(dmAlice);
+        expect(dmProfiles.every((p) => p.userId === 'u-alice')).toBe(true);
+
+        // Retrieval test: Alice asks about 阿鮑's drink -> Bob's 焙茶拿鐵 MUST outrank Alice's 冰美式!
+        h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '愛麗絲：超愛喝冰美式咖啡',
+            targetScopeKey: 'guild:g-p0b2',
+            targetScopeType: 'guild',
+            guildId: 'g-p0b2',
+            ownerUserId: 'u-alice',
+            relatedUserIds: ['u-alice'],
+            topics: ['飲料'],
+            sourceMessageIds: ['m-a'],
+            epistemicStatus: 'confirmed',
+            importance: 0.85,
+            confidence: 0.9,
+        });
+        h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '鮑伯：超愛喝熱焙茶拿鐵',
+            targetScopeKey: 'guild:g-p0b2',
+            targetScopeType: 'guild',
+            guildId: 'g-p0b2',
+            ownerUserId: 'u-bob',
+            relatedUserIds: ['u-bob'],
+            topics: ['飲料'],
+            sourceMessageIds: ['m-b'],
+            epistemicStatus: 'confirmed',
+            importance: 0.78,
+            confidence: 0.85,
+        });
+
+        const recalled = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '阿鮑平常愛喝什麼飲料？',
+            askerUserIds: ['u-alice'],
+            useDeltaLedger: false,
+        });
+        expect(recalled.length).toBeGreaterThanOrEqual(1);
+        const topByScore = [...recalled].sort((a, b) => b.score - a.score)[0]!;
+        expect(topByScore.memory.content).toContain('焙茶拿鐵');
+        expect(recalled.some((r) => r.memory.content.includes('冰美式'))).toBe(false);
+
+        await h.cleanup();
+    });
+
+    it('ConversationService injects target user profile instead of unrelated asker profile on third-party questions and omits profiles on unrelated trivia', async () => {
+        const mock = new MockProvider({ id: 'antigravity', responder: () => '收到！' });
+        const h = createTestHarness({
+            providers: [mock],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            useLlmDreaming: false,
+        });
+        const scope = makeChannelScope('g-prof', 'c-1');
+        const out = createMemoryAdapter();
+
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-alice',
+            displayName: '愛麗絲',
+            slotKey: 'location',
+            value: '基隆',
+        });
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-bob',
+            displayName: '鮑伯',
+            slotKey: 'location',
+            value: '屏東',
+        });
+
+        // 1. Alice asks about Bob -> Bob's profile injected, NOT Alice's unrelated profile!
+        await h.runtime.conversation.handleIncomingMessage({
+            messageId: 'cp-1',
+            scope,
+            authorId: 'u-alice',
+            authorName: '愛麗絲',
+            authorIsBot: false,
+            content: '<@bot> 鮑伯住在哪裡？',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            botUserId: 'bot',
+            nowMs: 1_700_000_000_000,
+            adapter: out.adapter,
+        });
+        const prompt1 = mock.calls[0]!.request.userPrompt;
+        expect(prompt1).toContain('屏東');
+        expect(prompt1).not.toContain('基隆');
+
+        // 2. Unrelated trivia -> NO participant_profiles noise injected!
+        await h.runtime.conversation.handleIncomingMessage({
+            messageId: 'cp-2',
+            scope,
+            authorId: 'u-alice',
+            authorName: '愛麗絲',
+            authorIsBot: false,
+            content: '<@bot> 光速每秒大概幾公里？',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            botUserId: 'bot',
+            nowMs: 1_700_000_010_000,
+            adapter: out.adapter,
+        });
+        const prompt2 = mock.calls[1]!.request.userPrompt;
+        expect(prompt2).not.toContain('<participant_profiles');
 
         await h.cleanup();
     });
