@@ -5,6 +5,8 @@ import type { AppLogger as Logger } from '../../shared/logging/index.js';
 import {
   extractMemoryCandidates,
   extractTopics,
+  resolveMemoryTargetScope,
+  type MemoryRecord,
   type MemoryStore,
   type UserProfileStore,
 } from '../memory/api.js';
@@ -595,27 +597,28 @@ export class DreamingWorker {
     let memoriesMerged = 0;
     let summaryCreated = false;
     const validMsgIds = new Set(messages.map((m) => m.discordMessageId));
-    const userScopeKey =
-      scope.scopeType === 'dm'
-        ? scope.scopeKey
-        : scope.guildId
-          ? `guild:${scope.guildId}`
-          : scope.scopeKey;
-    const userScopeType =
-      scope.scopeType === 'dm' ? 'dm' : scope.guildId ? 'guild' : scope.scopeType;
+    const batchAuthorIds = new Set(messages.map((m) => m.authorId));
+    const addedMemories: MemoryRecord[] = [];
+    const addedByOwner = new Map<string, string[]>();
 
-    // 1. Apply proposed memories via MemoryStore + MemoryGate
+    // 1. Apply proposed memories via shared resolveMemoryTargetScope + MemoryStore + MemoryGate
     for (const item of proposal.memoriesToAdd) {
+      if (scope.scopeType === 'dm' && scope.userId && item.ownerUserId && item.ownerUserId !== scope.userId) {
+        continue;
+      }
       const filteredMsgIds = item.sourceMessageIds.filter((id) => validMsgIds.has(id));
-      const isUserScoped =
-        item.tier === 'semantic' && (item.category === 'preference' || item.category === 'fact');
+      const { targetScopeKey, targetScopeType } = resolveMemoryTargetScope(scope, {
+        tier: item.tier,
+        category: item.category,
+        ownerUserId: item.ownerUserId,
+      });
 
       const res = this.memoryStore.ingestCandidate(scope, {
         tier: item.tier,
         category: item.category,
         content: item.content,
-        targetScopeKey: isUserScoped ? userScopeKey : scope.scopeKey,
-        targetScopeType: isUserScoped ? userScopeType : scope.scopeType,
+        targetScopeKey,
+        targetScopeType,
         guildId: scope.guildId,
         channelId: scope.channelId,
         ownerUserId: item.ownerUserId,
@@ -628,6 +631,14 @@ export class DreamingWorker {
         confidence: item.confidence,
       });
 
+      if (res.memory && (res.action === 'inserted' || res.action === 'superseded')) {
+        addedMemories.push(res.memory);
+        const ownerKey = res.memory.ownerUserId ?? '__unowned__';
+        const list = addedByOwner.get(ownerKey) ?? [];
+        list.push(res.memory.id);
+        addedByOwner.set(ownerKey, list);
+      }
+
       if (res.action === 'inserted') memoriesAdded++;
       else if (res.action === 'superseded') {
         memoriesAdded++;
@@ -635,11 +646,22 @@ export class DreamingWorker {
       }
     }
 
-    // 2. Apply validated profile updates (blocked if sensitive or memory_disabled)
+    // 2. Apply validated profile updates (blocked if sensitive, memory_disabled, or user not in batch)
+    //    Attach matching sourceMemoryId when available so forget / invalidation cleanly rebuilds profiles.
     for (const pu of proposal.profileUpdates) {
+      if (!batchAuthorIds.has(pu.userId)) continue;
       if (detectSensitiveContent(pu.value).hasSecret) continue;
       if (this.profiles.isMemoryDisabled(scope, pu.userId)) continue;
       if (scope.scopeType === 'dm' && scope.userId && scope.userId !== pu.userId) continue;
+
+      const valueLower = pu.value.trim().toLowerCase();
+      const matchedSource =
+        addedMemories.find(
+          (m) =>
+            m.ownerUserId === pu.userId &&
+            (m.factKey?.endsWith(`:${pu.slotKey}`) || m.content.toLowerCase().includes(valueLower)),
+        ) ??
+        addedMemories.find((m) => m.ownerUserId === pu.userId && m.tier === 'semantic');
 
       this.profiles.upsertFact({
         scope,
@@ -647,54 +669,37 @@ export class DreamingWorker {
         displayName: pu.displayName,
         slotKey: pu.slotKey,
         value: pu.value,
+        sourceMemoryId: matchedSource?.id,
       });
       if (pu.interactionHabits && !detectSensitiveContent(pu.interactionHabits).hasSecret) {
         this.profiles.setInteractionHabits(scope, pu.userId, pu.displayName, pu.interactionHabits);
       }
     }
 
-    // 3. Apply validated merges strictly within this scope
+    // 3. Apply authorized merges via MemoryStore (Writable Scope != Readable Scope; same owner invariant)
     for (const merge of proposal.merges) {
-      if (detectSensitiveContent(merge.mergedContent).hasSecret) continue;
-      const keep = this.memoryStore.getById(merge.keepId);
-      if (!keep || keep.status !== 'active' || keep.scopeKey !== scope.scopeKey) continue;
-
-      const validMergeIds: string[] = [];
-      for (const mid of merge.mergeIds) {
-        if (mid === keep.id) continue;
-        const m = this.memoryStore.getById(mid);
-        if (m && m.status === 'active' && m.scopeKey === scope.scopeKey) {
-          validMergeIds.push(mid);
-        }
-      }
-      if (validMergeIds.length === 0) continue;
-
-      const now = new Date().toISOString();
-      this.db.transaction(() => {
-        for (const mid of validMergeIds) {
-          this.db.sqlite
-            .prepare(`UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?`)
-            .run(keep.id, now, mid);
-          this.db.sqlite.prepare('DELETE FROM memories_fts_trigram WHERE memory_id = ?').run(mid);
-          this.db.sqlite.prepare('DELETE FROM memories_fts_unicode WHERE memory_id = ?').run(mid);
-        }
-        this.db.sqlite
-          .prepare('UPDATE memories SET content = ?, updated_at = ? WHERE id = ?')
-          .run(merge.mergedContent, now, keep.id);
-        this.db.sqlite.prepare('DELETE FROM memories_fts_trigram WHERE memory_id = ?').run(keep.id);
-        this.db.sqlite.prepare('DELETE FROM memories_fts_unicode WHERE memory_id = ?').run(keep.id);
-        const topicsStr = keep.topics.join(' ');
-        this.db.sqlite
-          .prepare('INSERT INTO memories_fts_trigram (memory_id, scope_key, content, topics) VALUES (?, ?, ?, ?)')
-          .run(keep.id, keep.scopeKey, merge.mergedContent, topicsStr);
-        this.db.sqlite
-          .prepare('INSERT INTO memories_fts_unicode (memory_id, scope_key, content, topics) VALUES (?, ?, ?, ?)')
-          .run(keep.id, keep.scopeKey, merge.mergedContent, topicsStr);
+      const merged = this.memoryStore.mergeByDreaming({
+        originScope: scope,
+        keepId: merge.keepId,
+        mergeIds: merge.mergeIds,
+        mergedContent: merge.mergedContent,
+        batchAuthorIds,
       });
-      memoriesMerged += validMergeIds.length;
+      memoriesMerged += merged.mergedCount;
     }
 
-    // 4. Create episodic summary & memory_event (preserving sourceMessageIds lineage for cascading forget!)
+    // 4. Apply authorized contradiction invalidations (semantically superseded, never forget/redact)
+    if (proposal.invalidateIds.length > 0) {
+      const inv = this.memoryStore.invalidateByDreaming({
+        originScope: scope,
+        memoryIds: proposal.invalidateIds,
+        batchAuthorIds,
+        addedByOwner,
+      });
+      memoriesSuperseded += inv.invalidatedIds.length;
+    }
+
+    // 5. Create episodic summary & memory_event (preserving sourceMessageIds lineage for cascading forget!)
     if (proposal.episodeSummary) {
       const ep = proposal.episodeSummary;
       const filteredMsgIds = ep.sourceMessageIds.filter((id) => validMsgIds.has(id));

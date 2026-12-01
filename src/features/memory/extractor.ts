@@ -1,4 +1,5 @@
 import type { ConversationScope } from '../../shared/security/scope.js';
+import { resolveMemoryTargetScope } from './scopeTarget.js';
 import type { EpistemicStatus, MemoryCandidate } from './types.js';
 
 export interface ExtractionInput {
@@ -62,19 +63,19 @@ function inferPreferenceSlot(text: string): string {
   return 'pref:general';
 }
 
-function resolveUserFactScope(scope: ConversationScope): {
+function resolvePersonalScope(
+  scope: ConversationScope,
+  category: MemoryCandidate['category'],
+  ownerUserId: string,
+): {
   targetScopeKey: string;
   targetScopeType: ConversationScope['scopeType'];
 } {
-  // User facts in a guild belong to Guild Scope so the bot knows this member across channels in that guild,
-  // while DM facts stay strictly in DM Scope!
-  if (scope.scopeType === 'dm') {
-    return { targetScopeKey: scope.scopeKey, targetScopeType: 'dm' };
-  }
-  if (scope.guildId) {
-    return { targetScopeKey: `guild:${scope.guildId}`, targetScopeType: 'guild' };
-  }
-  return { targetScopeKey: scope.scopeKey, targetScopeType: scope.scopeType };
+  return resolveMemoryTargetScope(scope, {
+    tier: 'semantic',
+    category,
+    ownerUserId,
+  });
 }
 
 /**
@@ -100,7 +101,8 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
   const relatedUsers = Array.from(
     new Set([input.authorId, ...(input.mentionedUserIds ?? [])]),
   );
-  const userScope = resolveUserFactScope(input.scope);
+  const userScope = resolvePersonalScope(input.scope, 'fact', input.authorId);
+  const explicitScope = resolvePersonalScope(input.scope, 'explicit', input.authorId);
   const candidates: MemoryCandidate[] = [];
 
   // 1. Explicit user instruction to remember something
@@ -114,8 +116,8 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
         tier: 'semantic',
         category: 'explicit',
         content: `${input.authorName} 明確要求記住：${body}`,
-        targetScopeKey: input.scope.scopeType === 'dm' ? input.scope.scopeKey : userScope.targetScopeKey,
-        targetScopeType: input.scope.scopeType === 'dm' ? 'dm' : userScope.targetScopeType,
+        targetScopeKey: explicitScope.targetScopeKey,
+        targetScopeType: explicitScope.targetScopeType,
         guildId: input.scope.guildId,
         channelId: input.scope.channelId,
         ownerUserId: input.authorId,

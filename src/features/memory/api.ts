@@ -7,7 +7,15 @@ export {
     type GateDecision,
 } from './gate.js';
 export { UserProfileStore } from './profiles.js';
-export { mapMemoryRow, MemoryStore, type ForgetResult, type IngestResult } from './store.js';
+export { resolveMemoryTargetScope, type TargetScopeDecision } from './scopeTarget.js';
+export {
+    mapMemoryRow,
+    MemoryStore,
+    type DreamingInvalidateResult,
+    type DreamingMergeResult,
+    type ForgetResult,
+    type IngestResult,
+} from './store.js';
 export {
     extractBigramsAndTokens,
     MemoryRetriever,

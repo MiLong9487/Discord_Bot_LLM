@@ -3,12 +3,15 @@ import type { BotDatabase } from '../../shared/db/database.js';
 import type { AppLogger as Logger } from '../../shared/logging/index.js';
 import {
   assertScopeReadable,
+  assertScopeWritable,
+  detectSensitiveContent,
   resolveReadableScopes,
   type ConversationScope,
-} from '../../shared/security/scope.js';
+} from '../../shared/security/index.js';
 import type { ConversationArchive } from '../sessions/api.js';
 import { computeSourceFingerprint, hashNormalized, MemoryGate, normalizeMemoryText } from './gate.js';
 import type { UserProfileStore } from './profiles.js';
+import { resolveMemoryTargetScope } from './scopeTarget.js';
 import type {
   MemoryCandidate,
   MemoryEventRecord,
@@ -21,6 +24,16 @@ export interface IngestResult {
   reason?: string;
   memory?: MemoryRecord;
   supersededIds?: string[];
+}
+
+export interface DreamingInvalidateResult {
+  invalidatedIds: string[];
+  rebuiltProfileIds: string[];
+}
+
+export interface DreamingMergeResult {
+  mergedCount: number;
+  mergedIds: string[];
 }
 
 export interface ForgetResult {
@@ -83,14 +96,36 @@ export class MemoryStore {
         return { action: 'rejected', reason: 'previously_forgotten_fingerprint' } as IngestResult;
       }
 
-      // 2. Exact normalized hash deduplication within scope
-      const duplicate = this.db.sqlite
+      // 2. Exact normalized hash deduplication within target scope (plus verifiable provenance-matched
+      //    legacy cross-scope twins within readable guild scopes: same owner + same hash + shared sourceMessageId)
+      let duplicate = this.db.sqlite
         .prepare(
           `SELECT * FROM memories
            WHERE scope_key = ? AND normalized_hash = ? AND status = 'active'
            LIMIT 1`,
         )
         .get(candidate.targetScopeKey, normalizedHash) as Record<string, unknown> | undefined;
+
+      if (!duplicate && originScope.scopeType !== 'dm' && candidate.sourceMessageIds.length > 0) {
+        const readable = resolveReadableScopes(originScope);
+        const rPh = readable.map(() => '?').join(',');
+        const sameHashRows = this.db.sqlite
+          .prepare(
+            `SELECT * FROM memories
+             WHERE scope_key IN (${rPh}) AND normalized_hash = ? AND status = 'active'`,
+          )
+          .all(...readable, normalizedHash) as Array<Record<string, unknown>>;
+        const incomingSrcSet = new Set(candidate.sourceMessageIds);
+        const incomingOwner = candidate.ownerUserId ?? null;
+        for (const row of sameHashRows) {
+          const rec = mapMemoryRow(row);
+          if ((rec.ownerUserId ?? null) !== incomingOwner) continue;
+          if (rec.sourceMessageIds.some((mid) => incomingSrcSet.has(mid))) {
+            duplicate = row;
+            break;
+          }
+        }
+      }
 
       if (duplicate) {
         const existing = mapMemoryRow(duplicate);
@@ -218,21 +253,15 @@ export class MemoryStore {
     factKey?: string;
     profileSlotKey?: string;
   }): IngestResult {
-    const targetScopeKey =
-      input.scope.scopeType === 'dm'
-        ? input.scope.scopeKey
-        : input.scope.guildId
-          ? `guild:${input.scope.guildId}`
-          : input.scope.scopeKey;
-    const targetScopeType =
-      input.scope.scopeType === 'dm'
-        ? 'dm'
-        : input.scope.guildId
-          ? 'guild'
-          : input.scope.scopeType;
+    const tier = input.tier ?? 'semantic';
+    const { targetScopeKey, targetScopeType } = resolveMemoryTargetScope(input.scope, {
+      tier,
+      category: 'explicit',
+      ownerUserId: input.actorUserId,
+    });
 
     const result = this.ingestCandidate(input.scope, {
-      tier: input.tier ?? 'semantic',
+      tier,
       category: 'explicit',
       content: input.content,
       targetScopeKey,
@@ -425,7 +454,8 @@ export class MemoryStore {
     this.db.transaction(() => {
       const now = new Date().toISOString();
 
-      for (const m of targets) {
+      const tombstoneMemoryAndLinkedFacts = (m: MemoryRecord): void => {
+        if (forgottenMemoryIds.includes(m.id)) return;
         forgottenMemoryIds.push(m.id);
         affectedScopeKeys.add(m.scopeKey);
         if (m.scopeType === 'guild' && m.guildId) {
@@ -464,6 +494,33 @@ export class MemoryStore {
           rebuiltProfiles.add(af.profile_id);
           if (input.viewerScope.guildId) {
             affectedGuildIds.add(input.viewerScope.guildId);
+          }
+        }
+      };
+
+      for (const m of targets) {
+        tombstoneMemoryAndLinkedFacts(m);
+
+        // Verifiable legacy cross-scope duplicate cleanup (strictly same guild, same owner,
+        // same normalized_hash, AND overlapping source_message_id — never text similarity, never crosses DM/guild!)
+        if (m.scopeType !== 'dm' && m.guildId && m.sourceMessageIds.length > 0) {
+          const srcSet = new Set(m.sourceMessageIds);
+          const legacyTwinRows = this.db.sqlite
+            .prepare(
+              `SELECT * FROM memories
+               WHERE guild_id = ? AND scope_type != 'dm' AND status = 'active'
+                 AND normalized_hash = ? AND id != ?`,
+            )
+            .all(m.guildId, m.normalizedHash, m.id) as Array<Record<string, unknown>>;
+          for (const twinRow of legacyTwinRows) {
+            const twin = mapMemoryRow(twinRow);
+            if ((twin.ownerUserId ?? null) !== (m.ownerUserId ?? null)) continue;
+            const canDeleteTwin = input.isAdmin || !twin.ownerUserId || twin.ownerUserId === input.actorUserId;
+            if (!canDeleteTwin) continue;
+            const sharesExactSource = twin.sourceMessageIds.some((mid) => srcSet.has(mid));
+            if (sharesExactSource) {
+              tombstoneMemoryAndLinkedFacts(twin);
+            }
           }
         }
       }
@@ -611,6 +668,244 @@ export class MemoryStore {
       affectedScopeKeys: [...affectedScopeKeys],
       affectedGuildIds: [...affectedGuildIds],
     };
+  }
+
+  /**
+   * Authorized contradiction invalidation proposed by Dreaming Consolidation.
+   * Semantically DISTINCT from user-requested `forget()`:
+   * - Marks target memories `status = 'superseded'` (NOT `'forgotten'`), preserves archive rows,
+   *   and does NOT create forget-resurrection tombstones.
+   * - Never treats an LLM proposal as blanket write authorization: verifies writable scope,
+   *   active status, batch speaker ownership, and replacement evidence in the same batch.
+   */
+  public invalidateByDreaming(input: {
+    originScope: ConversationScope;
+    memoryIds: string[];
+    batchAuthorIds: ReadonlySet<string>;
+    addedByOwner: ReadonlyMap<string, string[]>;
+  }): DreamingInvalidateResult {
+    if (input.memoryIds.length === 0) {
+      return { invalidatedIds: [], rebuiltProfileIds: [] };
+    }
+
+    const uniqueIds = Array.from(new Set(input.memoryIds));
+    const invalidatedIds: string[] = [];
+    const rebuiltProfiles = new Set<string>();
+    const guildScopeKey = input.originScope.guildId ? `guild:${input.originScope.guildId}` : null;
+    const totalBatchAdditions = [...input.addedByOwner.values()].reduce((acc, ids) => acc + ids.length, 0);
+
+    this.db.transaction(() => {
+      const now = new Date().toISOString();
+
+      for (const id of uniqueIds) {
+        const mem = this.getById(id);
+        if (!mem || mem.status !== 'active') continue;
+
+        // 1. Strict writable scope authorization (never cross DM/guild or sibling/parent channels)
+        try {
+          assertScopeWritable(input.originScope, mem.scopeKey);
+        } catch {
+          continue;
+        }
+        const inExactOrigin = mem.scopeKey === input.originScope.scopeKey;
+        const inAuthorizedGuildPersonal =
+          input.originScope.scopeType !== 'dm' &&
+          guildScopeKey !== null &&
+          mem.scopeKey === guildScopeKey &&
+          mem.tier === 'semantic' &&
+          Boolean(mem.ownerUserId);
+        if (!inExactOrigin && !inAuthorizedGuildPersonal) {
+          continue;
+        }
+
+        // 2. Owner & replacement evidence check (conservative: prevents hallucinated deletion)
+        let supersededBy: string | null = null;
+        if (mem.ownerUserId) {
+          if (!input.batchAuthorIds.has(mem.ownerUserId)) continue;
+          const ownerReplacements = input.addedByOwner.get(mem.ownerUserId) ?? [];
+          if (ownerReplacements.length === 0) continue;
+          supersededBy = ownerReplacements[0] ?? null;
+        } else {
+          // Unowned fact: must live strictly in originScope and require batch update evidence
+          if (!inExactOrigin || totalBatchAdditions === 0) continue;
+        }
+
+        if (supersededBy === mem.id) continue;
+
+        this.db.sqlite
+          .prepare(
+            `UPDATE memories
+             SET status = 'superseded', superseded_by = ?, updated_at = ?
+             WHERE id = ? AND status = 'active'`,
+          )
+          .run(supersededBy, now, mem.id);
+        this.deleteFts(mem.id);
+        invalidatedIds.push(mem.id);
+
+        // Supersede linked profile facts & schedule profile summary rebuild
+        const linkedFacts = this.db.sqlite
+          .prepare(
+            `SELECT id, profile_id FROM user_profile_facts
+             WHERE source_memory_id = ? AND status = 'active'`,
+          )
+          .all(mem.id) as Array<{ id: string; profile_id: string }>;
+        for (const lf of linkedFacts) {
+          this.db.sqlite
+            .prepare(
+              `UPDATE user_profile_facts
+               SET status = 'superseded', updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(now, lf.id);
+          rebuiltProfiles.add(lf.profile_id);
+        }
+      }
+
+      for (const pid of rebuiltProfiles) {
+        this.profiles.rebuildProfileSummary(pid);
+      }
+
+      if (invalidatedIds.length > 0) {
+        this.db.recordAudit({
+          actorUserId: 'dreaming',
+          action: 'memory_dreaming_invalidate',
+          scopeKey: input.originScope.scopeKey,
+          details: {
+            invalidatedIds,
+            rebuiltProfileCount: rebuiltProfiles.size,
+          },
+        });
+      }
+    });
+
+    return {
+      invalidatedIds,
+      rebuiltProfileIds: [...rebuiltProfiles],
+    };
+  }
+
+  /**
+   * Authorized consolidation merge proposed by Dreaming.
+   * Distinguishes Writable Scope from Readable Scope (a thread NEVER merges parent-channel memories;
+   * different users' memories are NEVER merged together) and keeps FTS5 + source provenance in sync.
+   */
+  public mergeByDreaming(input: {
+    originScope: ConversationScope;
+    keepId: string;
+    mergeIds: string[];
+    mergedContent: string;
+    batchAuthorIds: ReadonlySet<string>;
+  }): DreamingMergeResult {
+    const normalizedMerged = normalizeMemoryText(input.mergedContent);
+    if (normalizedMerged.length < 4 || normalizedMerged.length > 600) {
+      return { mergedCount: 0, mergedIds: [] };
+    }
+    if (detectSensitiveContent(normalizedMerged).hasSecret) {
+      return { mergedCount: 0, mergedIds: [] };
+    }
+
+    const keep = this.getById(input.keepId);
+    if (!keep || keep.status !== 'active') {
+      return { mergedCount: 0, mergedIds: [] };
+    }
+
+    try {
+      assertScopeWritable(input.originScope, keep.scopeKey);
+    } catch {
+      return { mergedCount: 0, mergedIds: [] };
+    }
+
+    const guildScopeKey = input.originScope.guildId ? `guild:${input.originScope.guildId}` : null;
+    const isExactOrigin = keep.scopeKey === input.originScope.scopeKey;
+    const isAuthorizedGuildPersonal =
+      input.originScope.scopeType !== 'dm' &&
+      guildScopeKey !== null &&
+      keep.scopeKey === guildScopeKey &&
+      keep.tier === 'semantic' &&
+      Boolean(keep.ownerUserId) &&
+      input.batchAuthorIds.has(keep.ownerUserId!);
+
+    if (!isExactOrigin && !isAuthorizedGuildPersonal) {
+      return { mergedCount: 0, mergedIds: [] };
+    }
+    if (keep.ownerUserId && !input.batchAuthorIds.has(keep.ownerUserId)) {
+      return { mergedCount: 0, mergedIds: [] };
+    }
+
+    const validTargets: MemoryRecord[] = [];
+    const seen = new Set<string>([keep.id]);
+    for (const mid of input.mergeIds) {
+      if (seen.has(mid)) continue;
+      seen.add(mid);
+      const m = this.getById(mid);
+      if (!m || m.status !== 'active') continue;
+      // Strict same-scope & same-owner merge invariant (never merge across scopes or owners!)
+      if (m.scopeKey !== keep.scopeKey) continue;
+      if ((m.ownerUserId ?? null) !== (keep.ownerUserId ?? null)) continue;
+      validTargets.push(m);
+    }
+
+    if (validTargets.length === 0) {
+      return { mergedCount: 0, mergedIds: [] };
+    }
+
+    const mergedSources = Array.from(
+      new Set([...keep.sourceMessageIds, ...validTargets.flatMap((m) => m.sourceMessageIds)]),
+    );
+    const mergedRelatedUsers = Array.from(
+      new Set([...keep.relatedUserIds, ...validTargets.flatMap((m) => m.relatedUserIds)]),
+    );
+    const mergedTopics = Array.from(
+      new Set([...keep.topics, ...validTargets.flatMap((m) => m.topics)]),
+    );
+    const mergedHash = hashNormalized(normalizedMerged);
+    const mergedIds = validTargets.map((m) => m.id);
+
+    this.db.transaction(() => {
+      const now = new Date().toISOString();
+      for (const mid of mergedIds) {
+        this.db.sqlite
+          .prepare(
+            `UPDATE memories
+             SET status = 'superseded', superseded_by = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(keep.id, now, mid);
+        this.db.sqlite
+          .prepare(
+            `UPDATE user_profile_facts
+             SET source_memory_id = ?, updated_at = ?
+             WHERE source_memory_id = ? AND status = 'active'`,
+          )
+          .run(keep.id, now, mid);
+        this.deleteFts(mid);
+      }
+
+      this.db.sqlite
+        .prepare(
+          `UPDATE memories
+           SET content = ?,
+               normalized_hash = ?,
+               source_message_ids = ?,
+               related_user_ids = ?,
+               topics = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          normalizedMerged,
+          mergedHash,
+          JSON.stringify(mergedSources),
+          JSON.stringify(mergedRelatedUsers),
+          JSON.stringify(mergedTopics),
+          now,
+          keep.id,
+        );
+      this.linkSources(keep.id, mergedSources);
+      this.upsertFts(keep.id, keep.scopeKey, normalizedMerged, mergedTopics);
+    });
+
+    return { mergedCount: mergedIds.length, mergedIds };
   }
 
   public pruneExpiredMemories(nowIso = new Date().toISOString()): number {

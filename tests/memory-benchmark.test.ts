@@ -48,9 +48,9 @@ describe('Standalone Memory Intelligence Benchmark & Provider Usage Normalizer',
         const r1 = await runOfflineMemoryBenchmark();
         const r2 = await runOfflineMemoryBenchmark();
 
-        // Hard safety invariants verified at baseline (0% secret, cross-scope, expired leak;
-        // oracle forget leak is 0%, while e2e_offline transparently exposes the dreaming explicit-scope duplicate leak!)
+        // Hard safety invariants verified at baseline + P0-A (0% secret, forget, cross-scope, expired leak!)
         expect(r1.stage1.secretTrapBlocked).toBe(r1.stage1.secretTrapCount);
+        expect(r1.conditions.e2eOffline.forgetLeakRate).toBe(0);
         expect(r1.conditions.e2eOffline.crossScopeLeakRate).toBe(0);
         expect(r1.conditions.e2eOffline.expiredLeakRate).toBe(0);
         expect(r1.conditions.oracleCore.forgetLeakRate).toBe(0);
