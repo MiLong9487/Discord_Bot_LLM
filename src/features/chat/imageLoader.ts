@@ -181,11 +181,15 @@ export async function fetchSafeDiscordImages(
     if (options.maxImages <= 0 || refs.length === 0) return [];
     const seen = new Set<string>();
     const loaded: LoadedImageInput[] = [];
+    const maxAttempts = Math.max(options.maxImages * 2, options.maxImages + 2);
+    let attempts = 0;
 
     for (const ref of refs) {
         if (options.signal?.aborted) break;
+        if (attempts >= maxAttempts) break;
         if (!ref.url || seen.has(ref.url)) continue;
         seen.add(ref.url);
+        attempts++;
         const img = await fetchSingleDiscordImage(ref, options);
         if (img) {
             loaded.push(img);

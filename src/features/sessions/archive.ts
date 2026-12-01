@@ -143,9 +143,13 @@ export class ConversationArchive {
       .prepare(
         `UPDATE messages
          SET content = '[deleted by user]', deleted_at = ?
-         WHERE discord_message_id IN (${placeholders}) AND deleted_at IS NULL`,
+         WHERE deleted_at IS NULL
+           AND (
+             discord_message_id IN (${placeholders})
+             OR (role = 'assistant' AND reply_to_message_id IN (${placeholders}))
+           )`,
       )
-      .run(new Date().toISOString(), ...discordMessageIds);
+      .run(new Date().toISOString(), ...discordMessageIds, ...discordMessageIds);
     return Number(res.changes);
   }
 

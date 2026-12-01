@@ -326,7 +326,9 @@ export class ConversationService {
         batch: CoalescedBatch,
         adapter: OutboundReplyAdapter,
     ): Promise<{ sentBubbles: string[]; provider?: ProviderId; silent?: boolean }> {
-        const result = await this.deps.coordinator.runExclusive(batch.scope.scopeKey, async signal => {
+        let result: { sentBubbles: string[]; provider?: ProviderId; silent?: boolean };
+        try {
+            result = await this.deps.coordinator.runExclusive(batch.scope.scopeKey, async signal => {
             const stopTyping = adapter.startTyping?.();
             try {
                 const defaultProvider = this.deps.providerManager.getPrimaryProviderId();
@@ -632,6 +634,13 @@ export class ConversationService {
                 stopTyping?.();
             }
         });
+        } catch (err) {
+            this.deps.logger.warn('Turn skipped before execution (coordinator stopped or queue full)', {
+                scopeKey: batch.scope.scopeKey,
+                reason: err instanceof Error ? err.message : String(err),
+            });
+            return { sentBubbles: [], silent: true };
+        }
 
         this.coalescer.flushIfHeld(batch.scope.scopeKey);
         return result;

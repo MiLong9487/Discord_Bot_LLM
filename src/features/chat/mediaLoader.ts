@@ -236,9 +236,14 @@ export async function fetchSafeDiscordMedia(
     const results: LoadedMediaInput[] = [];
     let audioCount = 0;
     let videoCount = 0;
+    const maxWanted = (options.allowAudio ? options.maxAudio : 0) + (options.allowVideo ? options.maxVideo : 0);
+    if (maxWanted <= 0) return [];
+    const maxAttempts = Math.max(maxWanted * 2, maxWanted + 2);
+    let attempts = 0;
 
     for (const ref of refs) {
         if (options.signal?.aborted) break;
+        if (attempts >= maxAttempts) break;
         if (!ref.url || seen.has(ref.url)) continue;
         seen.add(ref.url);
 
@@ -247,6 +252,7 @@ export async function fetchSafeDiscordMedia(
         if (kind === 'audio' && (!options.allowAudio || audioCount >= options.maxAudio)) continue;
         if (kind === 'video' && (!options.allowVideo || videoCount >= options.maxVideo)) continue;
 
+        attempts++;
         const maxBytes = kind === 'audio' ? options.audioMaxBytes : options.videoMaxBytes;
         const loaded = await fetchSingleDiscordMedia(ref, kind, maxBytes, options);
         if (!loaded) continue;

@@ -82,6 +82,16 @@ docker run -d \
   ```bash
   sqlite3 data/bot.sqlite ".backup 'backup-$(date +%F).sqlite'"
   ```
-- **資料保存政策**：原始訊息依 `memory.archiveRetentionDays`（預設 90 天）於 Dreaming 週期自動清理過期記錄；使用者亦可隨時透過 `/memory forget` 或 `/memory disable` 控制個人資料（同時使受影響的活躍 Provider Session 失效；第三方 Provider 雲端留存依各家條款規範）。
-- **OS 層權限邊界**：應用層環境清洗、空白 `cwd` 與工具拒絕規則無法單獨等同 OS 層檔案隔離（特別是 `codex --sandbox read-only` 仍可讀取該 Unix 使用者有權讀取的檔案）。正式多租戶或高敏環境建議以專用低權限帳號（`chmod 600 .env`）或容器隔離 Bot 憑證、SQLite 與主機敏感資料。
+- **資料保存政策**：原始訊息依 `memory.archiveRetentionDays`（預設 90 天）於 Dreaming 週期自動清理過期記錄；使用者亦可隨時透過 `/memory forget` 或 `/memory disable` 控制個人資料（同時使受影響的活躍 Provider Session、Handoff、進行中對話回合與背景整理失效；第三方 Provider 雲端對歷史請求的留存則依各家條款規範，無法從本機強制抹除）。
+- **四層安全邊界與選用 OS 層強隔離**：
+  1. **Provider 工具限制**：透過 CLI 旗標與 Policy（`claude --tools ""`、`agy --settings` 嚴格 `deny`）阻擋模型呼叫 Shell／讀寫檔／MCP；但 `codex --sandbox read-only` 僅限制寫入、**不等同主機檔案讀取隔離**。
+  2. **環境變數清洗**：子程序僅取得白名單環境變數，不繼承 `DISCORD_TOKEN`、`ADMIN_USER_IDS` 等設定。
+  3. **Unix 檔案權限（如 `chmod 600 .env`）**：僅隔離**不同 Unix UID 的其他主機帳號**；在個人主機單一使用者層 `systemd` 部署（Bot 與 Agent 子程序同屬相同 UID）下，**`chmod 600` 無法阻止子程序讀取同帳號的 `.env` 或 `data/bot.sqlite`**。
+  4. **選用的真正 OS 層強隔離**：個人自架主機維持目前使用者層 `systemd` 即可；若部署於多租戶、高敏環境或啟用 `codex` 時，應在部署層提供真正的 OS 隔離（例如獨立容器搭配唯讀掛載與獨立 Secrets 管理、或將持有 `.env`/SQLite 的主程序與執行外部 Agent CLI 的行程拆分為不同 UID／獨立隔離節點），而非在 Node.js 內自刻沙箱。
+- **舊版指令所有權遷移與衝突處理**：
+  - 由 Migration v2 升級至 v3 時，`command_ownership.application_id` 會於首次正常同步時自動回填，無需人工介入。
+  - 若由尚未建立 `command_ownership` 表的舊版本或清空後的資料庫啟動，且 Discord 遠端已存在同名指令（例如 `/status`），系統會採 **Fail-Closed** 拒絕覆蓋，且執行期 Interaction Router 亦只執行已通過 `commandId` 與所有權驗證的指令（不會誤執行未確認所有權的遠端指令）。
+  - 維運處理方式（無需互動式認領精靈或分散式鎖）：
+    1. 若該遠端指令屬於其他共用 Token 的外部後端：設定 `DISCORD_COMMAND_PREFIX`（例如 `ai-`）避開命名衝突即可。
+    2. 若確認該遠端指令是本專案舊版所留：先透過 Discord API 或 Developer Portal 刪除該舊遠端指令，再重啟本服務即可重新建立並寫入本地所有權紀錄。
 - **異常排查**：透過 Discord `/status` 查看各 Provider 可用性、額度冷卻狀態、待整理訊息數與 FTS5 狀態；所有 Log 為結構化 JSON 並自動遮蔽 Token、憑證與附件 URL Query 簽章。

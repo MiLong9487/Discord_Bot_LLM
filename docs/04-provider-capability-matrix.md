@@ -34,7 +34,7 @@
 | **Token / Usage 統計** | 支援（`thread/tokenUsage/updated` 或 exec usage 欄位） | 支援（`result.usage` / `total_cost_usd`） | **已實測支援**（`result.usage`: `input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_tokens`） |
 | **額度耗盡偵測** | 解析 HTTP 429 / `insufficient_quota` / `rate_limit_exceeded` / `usage limit` 錯誤事件與退出碼 | 解析 `rate_limit` / `overloaded` / `credit balance` / `quota` 錯誤事件與退出碼 | 解析 `quota` / `RESOURCE_EXHAUSTED` / `429` / `credits exhausted` / `⚠ agent executor error:` 假成功橫幅 |
 | **多模態能力** | 圖片（`localImage` 暫存檔，回合後清理）；不支援音訊／影片（自動剝離並誠實提示降級） | 圖片（`stream-json` 內嵌 base64，免暫存檔）；不支援音訊／影片（自動剝離並誠實提示降級） | 圖片（`agy acp` 內嵌 base64）；音訊／影片（`CHAT_READ_AUDIO` / `CHAT_READ_VIDEO` 預設關閉，開啟時僅限單回合 `0o700` 隔離資料夾） |
-| **已知版本差異與安全邊界** | `codex app-server` 不接受 `-p/--profile`；`read-only` sandbox 不等同主機檔案讀取隔離，務必以專用低權限 Unix 帳號或容器隔離 `.env`/SQLite | 舊版 CLI 可能不支援 `--effort` 或 `--tools ""`；`~/.claude/settings.json` 的 `env` 會覆蓋子程序 env | `agy` v1.5.20 在 `init` 仍會列出內建工具清單，但實際呼叫時會由 `deny` 規則於執行前強制攔截（已實測驗證 `run_command` 與 `read_file` 皆被阻擋） |
+| **已知版本差異與安全邊界** | `codex app-server` 不接受 `-p/--profile`；`read-only` sandbox 僅阻擋寫入而**不阻擋讀取**，且同 UID 下 `chmod 600` 無法隔離子程序，高敏環境請見 [部署指南](06-deployment-operations.md) 採異 UID／容器 OS 層隔離 | 舊版 CLI 可能不支援 `--effort` 或 `--tools ""`；`~/.claude/settings.json` 的 `env` 會覆蓋子程序 env | `agy` v1.5.20 在 `init` 仍會列出內建工具清單，但實際呼叫時會由 `deny` 規則於執行前強制攔截（已實測驗證 `run_command` 與 `read_file` 皆被阻擋） |
 
 ---
 

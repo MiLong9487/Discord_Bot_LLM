@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { startBot } from '../src/app/bootstrap.js';
 import { executeMemoryForget, executeMemoryTogglePersonal } from '../src/commands/memory/index.js';
 import { executeProviderAction } from '../src/commands/provider/index.js';
+import { fetchSafeDiscordImages } from '../src/features/chat/api.js';
 import { DreamingProposalSchema } from '../src/features/dreaming/api.js';
 import { MockProvider, ProviderError } from '../src/features/providers/api.js';
 import { SessionCoordinator } from '../src/features/sessions/api.js';
@@ -643,5 +644,137 @@ describe('Hardening & Reliability Regression Suite', () => {
         expect(h3.runtime.sessions.get(scope.scopeKey)?.activeProvider).toBe('claude');
         expect(out.sent).toHaveLength(0);
         await h3.cleanup();
+    });
+
+    it('Remaining risks: Coordinator enforces bounded queue & strict concurrency, image loader caps failed attempts, and /memory forget redacts bot echo from Handoff & cancels in-flight chat', async () => {
+        // 1. SessionCoordinator never overshoots maxConcurrentTurns and rejects excess beyond bounded queue
+        const coord = new SessionCoordinator(1, 2);
+        let peakActive = 0;
+        const gates: Array<() => void> = [];
+        const makeBlockingTask = (idx: number) =>
+            coord.runExclusive(`scope:${idx}`, async () => {
+                peakActive = Math.max(peakActive, coord.getActiveCount());
+                await new Promise<void>(resolve => {
+                    gates.push(resolve);
+                });
+                return idx;
+            });
+
+        const t1 = makeBlockingTask(1); // active (1/1)
+        const t2 = makeBlockingTask(2); // queued (1/2)
+        const t3 = makeBlockingTask(3); // queued (2/2)
+        await expect(makeBlockingTask(4)).rejects.toThrow(/capacity exceeded/i);
+
+        // Release sequentially and verify peakActive NEVER exceeds 1
+        while (gates.length < 1) await new Promise(r => setImmediate(r));
+        gates.shift()!();
+        await t1;
+        while (gates.length < 1) await new Promise(r => setImmediate(r));
+        gates.shift()!();
+        await t2;
+        while (gates.length < 1) await new Promise(r => setImmediate(r));
+        gates.shift()!();
+        await t3;
+        expect(peakActive).toBe(1);
+
+        // 2. Image loader caps total fetch attempts even when a batch contains many failing attachments
+        let fetchAttempts = 0;
+        const manyRefs = Array.from({ length: 12 }, (_, i) => ({
+            url: `https://cdn.discordapp.com/attachments/1/2/img-${i}.png`,
+            name: `img-${i}.png`,
+            contentType: 'image/png',
+        }));
+        const imgs = await fetchSafeDiscordImages(manyRefs, {
+            maxImages: 2,
+            maxBytes: 1024,
+            timeoutMs: 1000,
+            lookup: async () => [{ address: '162.159.135.232', family: 4 }],
+            fetchImpl: async () => {
+                fetchAttempts++;
+                return new Response(null, { status: 404 });
+            },
+        });
+        expect(imgs).toHaveLength(0);
+        expect(fetchAttempts).toBeLessThanOrEqual(4);
+
+        // 3. /memory forget redacts BOTH user source message AND bot echo reply (clean Handoff) + cancels in-flight chat
+        let releaseInFlight!: () => void;
+        let inFlightStarted!: () => void;
+        const inFlightGate = new Promise<void>(r => {
+            inFlightStarted = r;
+        });
+        let callNum = 0;
+        const provider = new MockProvider({
+            id: 'codex',
+            responder: async () => {
+                callNum++;
+                if (callNum === 1) {
+                    return '喔喔原來你住在花蓮瑞穗溫泉附近！';
+                }
+                inFlightStarted();
+                await new Promise<void>(r => {
+                    releaseInFlight = r;
+                });
+                return '你剛剛說花蓮瑞穗溫泉對吧？';
+            },
+        });
+        const h = createTestHarness({
+            providers: [provider],
+            primaryProvider: 'codex',
+            fallbackOrder: ['codex'],
+        });
+        const scope = makeChannelScope('g-forget-handoff', 'c-1');
+        const out = createMemoryAdapter();
+
+        // Turn 1: user shares location -> extracted into memory AND echoed by bot reply in archive
+        await h.runtime.conversation.handleIncomingMessage({
+            messageId: 'fh-1',
+            scope,
+            authorId: 'u1',
+            authorName: '阿明',
+            authorIsBot: false,
+            content: '@小光 我住在花蓮瑞穗溫泉附近',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            nowMs: 1_700_000_000_000,
+            adapter: out.adapter,
+        });
+        expect(out.sent).toHaveLength(1);
+        expect(h.runtime.conversation.buildHandoffSummary(scope)).toContain('花蓮瑞穗溫泉');
+
+        // Turn 2 starts slow in-flight chat referencing old context; user runs /memory forget mid-flight!
+        const turn2 = h.runtime.conversation.handleIncomingMessage({
+            messageId: 'fh-2',
+            scope,
+            authorId: 'u1',
+            authorName: '阿明',
+            authorIsBot: false,
+            content: '@小光 我住哪裡來著？',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            nowMs: 1_700_000_005_000,
+            adapter: out.adapter,
+        });
+        await inFlightGate;
+
+        executeMemoryForget(
+            h.runtime,
+            { userId: 'u1', isGuildAdmin: false, adminUserIds: [] },
+            scope,
+            '花蓮瑞穗溫泉',
+        );
+        releaseInFlight();
+        await turn2;
+
+        // Bot's stale Turn 2 reply MUST NOT be sent, AND Handoff summary MUST NOT contain user msg OR bot echo!
+        expect(out.sent).toHaveLength(1);
+        expect(h.runtime.conversation.buildHandoffSummary(scope)).not.toContain('花蓮瑞穗溫泉');
+        expect(h.runtime.sessions.get(scope.scopeKey)?.providerSessionId).toBeNull();
+
+        await h.cleanup();
     });
 });

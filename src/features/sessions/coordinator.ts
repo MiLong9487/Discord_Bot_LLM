@@ -27,10 +27,16 @@ export class SessionCoordinator {
   private readonly inFlight = new Set<Promise<unknown>>();
   private readonly dedup = new SeenMessageDeduplicator();
   private activeGlobalCount = 0;
-  private readonly globalWaiters: Array<() => void> = [];
+  private readonly globalWaiters: Array<(granted: boolean) => void> = [];
+  private readonly maxQueuedTurns: number;
   private stopped = false;
 
-  constructor(private readonly maxConcurrentTurns = 4) {}
+  constructor(
+    private readonly maxConcurrentTurns = 4,
+    maxQueuedTurns?: number,
+  ) {
+    this.maxQueuedTurns = maxQueuedTurns ?? Math.max(16, maxConcurrentTurns * 4);
+  }
 
   public isNewMessage(messageId: string): boolean {
     return this.dedup.markIfNew(messageId);
@@ -46,6 +52,10 @@ export class SessionCoordinator {
 
   public getActiveCount(): number {
     return this.activeGlobalCount;
+  }
+
+  public getQueuedCount(): number {
+    return this.globalWaiters.length;
   }
 
   /**
@@ -81,14 +91,14 @@ export class SessionCoordinator {
 
   /**
    * Marks coordinator stopped so queued tasks NEVER start after shutdown begins,
-   * aborts all running tasks, wakes queued waiters, and awaits all in-flight tasks settling.
+   * aborts all running tasks, rejects queued waiters, and awaits all in-flight tasks settling.
    */
   public async shutdown(): Promise<void> {
     this.stopped = true;
     this.cancelAll();
     while (this.globalWaiters.length > 0) {
       const wake = this.globalWaiters.shift();
-      wake?.();
+      wake?.(false);
     }
     const pending = [...this.inFlight];
     if (pending.length > 0) {
@@ -97,9 +107,8 @@ export class SessionCoordinator {
   }
 
   /**
-   * Serializes execution per ConversationScope while capping global concurrency.
-   * Guarantees zero session contamination across concurrent multi-user traffic,
-   * and refuses queued work if `shutdown()` has been initiated.
+   * Serializes execution per ConversationScope while capping BOTH global concurrency
+   * and total pending queue depth (no unbounded wait queue).
    */
   public runExclusive<T>(
     scopeKey: string,
@@ -107,6 +116,9 @@ export class SessionCoordinator {
   ): Promise<T> {
     if (this.stopped) {
       return Promise.reject(new Error('SessionCoordinator is stopped'));
+    }
+    if (this.inFlight.size >= this.maxConcurrentTurns + this.maxQueuedTurns) {
+      return Promise.reject(new Error('SessionCoordinator queue capacity exceeded'));
     }
 
     const previous = this.scopeQueues.get(scopeKey) ?? Promise.resolve();
@@ -165,17 +177,31 @@ export class SessionCoordinator {
       this.activeGlobalCount++;
       return true;
     }
-    await new Promise<void>((resolve) => {
+    if (this.globalWaiters.length >= this.maxQueuedTurns) {
+      throw new Error('SessionCoordinator queue capacity exceeded');
+    }
+    // Slot is transferred directly by releaseGlobalSlot() (never double-counted across microtasks)
+    const granted = await new Promise<boolean>((resolve) => {
       this.globalWaiters.push(resolve);
     });
-    if (this.stopped) return false;
-    this.activeGlobalCount++;
+    if (!granted) return false;
+    if (this.stopped) {
+      // Returned slot must be released so activeGlobalCount stays accurate
+      this.releaseGlobalSlot();
+      return false;
+    }
     return true;
   }
 
   private releaseGlobalSlot(): void {
+    if (!this.stopped && this.globalWaiters.length > 0) {
+      const next = this.globalWaiters.shift();
+      if (next) {
+        // Transfer slot directly without decrementing activeGlobalCount so no contender can overshoot maxConcurrentTurns
+        next(true);
+        return;
+      }
+    }
     this.activeGlobalCount = Math.max(0, this.activeGlobalCount - 1);
-    const next = this.globalWaiters.shift();
-    if (next) next();
   }
 }

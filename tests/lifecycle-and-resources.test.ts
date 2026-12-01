@@ -5,9 +5,10 @@ import path from 'node:path';
 import type { Client } from 'discord.js';
 import { describe, expect, it } from 'vitest';
 import { startBot } from '../src/app/bootstrap.js';
+import { acquireLockfile } from '../src/app/lockfile.js';
 import { runStreamingProcess } from '../src/features/providers/processRunner.js';
 import { loadConfig } from '../src/shared/config/index.js';
-import { createSilentLogger } from '../src/shared/logging/index.js';
+import { ConfigurationError, createSilentLogger } from '../src/shared/logging/index.js';
 
 class FakeGatewayClient extends EventEmitter {
     public commands = new Map();
@@ -188,5 +189,45 @@ describe('Bootstrap Lifecycle, Graceful Shutdown, Restart & Process Reaping', ()
                 signal: controller.signal,
             }),
         ).rejects.toMatchObject({ code: 'CANCELLED' });
+    });
+
+    it('Lockfile enforces single-instance contention, recovers stale/corrupted locks atomically, and checks ownership before release', () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-lock-unit-'));
+        const lockPath = path.join(tmpDir, '.bot.lock');
+        try {
+            // 1. Live instance acquires lock; simultaneous second contender MUST fail with ConfigurationError
+            //    and MUST NOT delete the first instance's lockfile!
+            const releaseFirst = acquireLockfile(tmpDir);
+            expect(fs.existsSync(lockPath)).toBe(true);
+            const firstContent = fs.readFileSync(lockPath, 'utf8').trim();
+            expect(firstContent.startsWith(`${process.pid}:`)).toBe(true);
+
+            expect(() => acquireLockfile(tmpDir)).toThrow(ConfigurationError);
+            expect(fs.existsSync(lockPath)).toBe(true);
+            expect(fs.readFileSync(lockPath, 'utf8').trim()).toBe(firstContent);
+
+            // 2. Ownership-verified release: if lockfile now belongs to a different owner token,
+            //    calling a stale release closure MUST NOT remove the current owner's lockfile!
+            fs.writeFileSync(lockPath, `${process.pid}:other-owner-token\n`, 'utf8');
+            releaseFirst();
+            expect(fs.existsSync(lockPath)).toBe(true);
+            expect(fs.readFileSync(lockPath, 'utf8').trim()).toBe(`${process.pid}:other-owner-token`);
+
+            // 3. Stale lock from abnormal exit (non-existent PID) is cleaned up & atomically re-acquired
+            fs.writeFileSync(lockPath, '99999999:dead-instance-token\n', 'utf8');
+            const releaseRecovered = acquireLockfile(tmpDir);
+            expect(fs.readFileSync(lockPath, 'utf8').trim().startsWith(`${process.pid}:`)).toBe(true);
+            releaseRecovered();
+            expect(fs.existsSync(lockPath)).toBe(false);
+
+            // 4. Corrupted / empty lockfile from sudden crash is recovered cleanly
+            fs.writeFileSync(lockPath, 'not-a-valid-pid', 'utf8');
+            const releaseFromCorrupt = acquireLockfile(tmpDir);
+            expect(fs.existsSync(lockPath)).toBe(true);
+            releaseFromCorrupt();
+            expect(fs.existsSync(lockPath)).toBe(false);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });

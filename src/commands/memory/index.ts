@@ -1,4 +1,5 @@
 import { MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import type { ConversationService, GroupChatterState } from '../../features/chat/api.js';
 import type { DreamingWorker } from '../../features/dreaming/api.js';
 import type { MemoryRetriever, MemoryStore, UserProfileStore } from '../../features/memory/api.js';
 import type { SessionCoordinator, SessionStore } from '../../features/sessions/api.js';
@@ -18,6 +19,8 @@ export interface MemoryCommandContext {
     readonly sessions?: SessionStore;
     readonly coordinator?: SessionCoordinator;
     readonly dreaming?: DreamingWorker;
+    readonly chatter?: GroupChatterState;
+    readonly conversation?: ConversationService;
 }
 
 export function executeMemoryShow(ctx: MemoryCommandContext, scope: ConversationScope, limit = 15): string {
@@ -94,6 +97,8 @@ export function executeMemoryForget(
         ctx.coordinator?.cancelScope(sk);
         ctx.dreaming?.cancelScope(sk, false);
         ctx.retriever.ledger.clearScope(sk);
+        ctx.chatter?.clearScope(sk);
+        ctx.conversation?.coalescer.clearScope(sk);
         if (ctx.sessions && !result.affectedGuildIds.some(gid => sk.startsWith(`guild:${gid}:`))) {
             if (ctx.sessions.invalidateScope(sk)) {
                 invalidatedSessions++;
