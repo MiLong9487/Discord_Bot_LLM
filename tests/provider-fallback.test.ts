@@ -138,4 +138,55 @@ describe('Provider Fallback, Quota Exhaustion Circuit Breaker & Error Recovery',
             'AUTH_ERROR',
         );
     });
+
+    it('Dreaming uses each provider dreamingModel and dreamingEffort during quota fallback (agy -> claude -> codex)', async () => {
+        const agy = new MockProvider({
+            id: 'antigravity',
+            failWith: () => new ProviderError('antigravity', 'QUOTA_EXHAUSTED', 'quota exhausted'),
+        });
+        const claude = new MockProvider({
+            id: 'claude',
+            failWith: () => new ProviderError('claude', 'QUOTA_EXHAUSTED', 'credit balance exhausted'),
+        });
+        const codex = new MockProvider({
+            id: 'codex',
+            responder: () => JSON.stringify({ memoriesToAdd: [], profileUpdates: [] }),
+        });
+
+        const h = createTestHarness({
+            providers: [agy, claude, codex],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity', 'claude', 'codex'],
+            useLlmDreaming: true,
+        });
+        h.config.providers.antigravity.dreamingModel = 'gemini-4-hydrogen-low';
+        h.config.providers.antigravity.dreamingEffort = 'low';
+        h.config.providers.claude.dreamingModel = 'haiku';
+        h.config.providers.claude.dreamingEffort = 'low';
+        h.config.providers.codex.dreamingModel = 'gpt-6-luna';
+        h.config.providers.codex.dreamingEffort = 'low';
+
+        const scope = makeChannelScope('g-dream-fb', 'c-1');
+        h.runtime.archive.append({
+            discordMessageId: 'df-1',
+            scope,
+            authorId: 'u1',
+            authorName: '阿明',
+            role: 'user',
+            content: '我明天要去台南出差',
+            createdAt: new Date(1_700_000_000_000).toISOString(),
+        });
+
+        const report = await h.runtime.dreaming.consolidateScope(scope, 'manual');
+        expect(report.status).toBe('completed');
+        expect(report.providerUsed).toBe('codex');
+        expect(codex.calls).toHaveLength(1);
+        expect(codex.calls[0]!.request.model).toBe('gpt-6-luna');
+        expect(codex.calls[0]!.request.effort).toBe('low');
+
+        expect(h.runtime.providerManager.getDreamingModelFor('antigravity')).toBe('gemini-4-hydrogen-low');
+        expect(h.runtime.providerManager.getDreamingModelFor('claude')).toBe('haiku');
+        expect(h.runtime.providerManager.getDreamingModelFor('codex')).toBe('gpt-6-luna');
+        await h.cleanup();
+    });
 });

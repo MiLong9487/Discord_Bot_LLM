@@ -279,6 +279,36 @@ export class ProviderManager {
     return 'medium';
   }
 
+  public getDreamingModelFor(id: ProviderId): string | undefined {
+    const providerSpecific =
+      id === 'antigravity'
+        ? this.config.providers.antigravity.dreamingModel
+        : id === 'codex'
+          ? this.config.providers.codex.dreamingModel
+          : id === 'claude'
+            ? this.config.providers.claude.dreamingModel
+            : '';
+    if (providerSpecific) return providerSpecific;
+
+    const configuredPrimary = this.config.dreaming.provider || this.primaryProvider;
+    if (id === configuredPrimary && this.config.dreaming.model) {
+      return this.config.dreaming.model;
+    }
+    return this.getDefaultModelFor(id);
+  }
+
+  public getDreamingEffortFor(id: ProviderId): ReasoningEffort {
+    const providerSpecific =
+      id === 'antigravity'
+        ? this.config.providers.antigravity.dreamingEffort
+        : id === 'codex'
+          ? this.config.providers.codex.dreamingEffort
+          : id === 'claude'
+            ? this.config.providers.claude.dreamingEffort
+            : undefined;
+    return providerSpecific ?? this.config.dreaming.effort ?? 'low';
+  }
+
   public async disposeAll(): Promise<void> {
     for (const p of this.providers.values()) {
       await p.dispose();

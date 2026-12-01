@@ -70,8 +70,10 @@ export const AppConfigSchema = z.object({
                     enabled: z.boolean().default(true),
                     binary: z.string().default('agy'),
                     mode: z.enum(['headless', 'acp']).default('headless'),
-                    defaultModel: z.string().default('gemini-3.8-flash-medium'),
-                    defaultEffort: ReasoningEffortSchema.default('medium'),
+                    defaultModel: z.string().default('gemini-4-neon-low'),
+                    defaultEffort: ReasoningEffortSchema.default('low'),
+                    dreamingModel: z.string().default('gemini-4-hydrogen-low'),
+                    dreamingEffort: ReasoningEffortSchema.optional(),
                     stripApiKeys: z.boolean().default(true),
                     appDataDirPrefix: z.string().default('discord-bot-llm'),
                 })
@@ -82,7 +84,9 @@ export const AppConfigSchema = z.object({
                     binary: z.string().default('codex'),
                     mode: z.enum(['app-server', 'exec']).default('app-server'),
                     defaultModel: z.string().default(''),
-                    defaultEffort: ReasoningEffortSchema.default('medium'),
+                    defaultEffort: ReasoningEffortSchema.default('low'),
+                    dreamingModel: z.string().default(''),
+                    dreamingEffort: ReasoningEffortSchema.optional(),
                 })
                 .default({}),
             claude: z
@@ -90,7 +94,9 @@ export const AppConfigSchema = z.object({
                     enabled: z.boolean().default(true),
                     binary: z.string().default('claude'),
                     defaultModel: z.string().default('sonnet'),
-                    defaultEffort: ReasoningEffortSchema.default('medium'),
+                    defaultEffort: ReasoningEffortSchema.default('low'),
+                    dreamingModel: z.string().default('haiku'),
+                    dreamingEffort: ReasoningEffortSchema.optional(),
                 })
                 .default({}),
         })
@@ -109,7 +115,7 @@ export const AppConfigSchema = z.object({
         .object({
             enabled: z.boolean().default(true),
             provider: z.union([ProviderIdSchema, z.literal('')]).default(''),
-            model: z.string().default('gemini-3.8-flash-low'),
+            model: z.string().default(''),
             effort: ReasoningEffortSchema.default('low'),
             messageThreshold: z.number().int().min(3).max(500).default(15),
             idleMinutes: z.number().int().min(1).max(1440).default(20),

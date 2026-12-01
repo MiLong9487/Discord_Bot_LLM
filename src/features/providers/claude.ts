@@ -158,6 +158,8 @@ export class ClaudeCodeProvider implements AgentProvider {
     const startMs = Date.now();
     const timeoutMs = request.timeoutMs ?? this.config.providers.timeoutMs;
     const model = request.model || this.config.providers.claude.defaultModel || 'sonnet';
+    const rawEffort = request.effort || this.config.providers.claude.defaultEffort;
+    const claudeEffort = rawEffort === 'xhigh' || rawEffort === 'max' ? 'high' : rawEffort;
 
     const allowWebSearch = request.allowWebSearch === true && request.purpose === 'chat';
     const hasImages = Boolean(request.images && request.images.length > 0);
@@ -186,6 +188,10 @@ export class ClaudeCodeProvider implements AgentProvider {
       '--model',
       model,
     );
+
+    if (claudeEffort) {
+      args.push('--effort', claudeEffort);
+    }
 
     if (request.providerSessionId) {
       args.push('--resume', request.providerSessionId);

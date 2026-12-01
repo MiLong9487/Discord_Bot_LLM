@@ -10,9 +10,9 @@
 | --- | --- | --- | --- |
 | 作業系統 / 架構 | Linux Debian 13 (`aarch64` / ARM64) | `Linux 6.12.118+deb13-arm64` | 原生驗證 ARM64 相容性 |
 | Node.js LTS | 已安裝 | `v24.22.3` (`~/.local/bin/node`) | 內建 `node:sqlite` (`SQLite 3.54.1`) 實測原生支援 FTS5 `unicode61` 與 `trigram` |
-| Google Antigravity (`agy`) | **已安裝且已登入** | `v1.5.20` (`~/.local/bin/agy`) | 實測 `agy models`、`agy -p --output-format stream-json`、`agy acp`、`--conversation` 恢復、以及 `--settings` 嚴格 `deny` 阻擋 Shell/讀檔皆運作正常 |
-| Anthropic Claude Code (`claude`) | **已安裝** | `v2.1.332` (`~/.local/bin/claude`) | 已實測探測 CLI 旗標與 `--tools ""` / `stream-json` 規格（尚未於正式聊天端到端耗用額度實測） |
-| OpenAI Codex (`codex`) | 未安裝（未實機驗證） | — | Provider 依官方 CLI / `app-server` 規格實作；未安裝時由 `checkAvailability()` 標記不可用並安全降級。注意：`--sandbox read-only` 僅限制寫入而非主機唯讀隔離，部署時須配合專用低權限 Unix 使用者或容器隔離敏感檔案 |
+| Google Antigravity (`agy`) | **已安裝且已實機驗證** | `v1.5.21` (`~/.local/bin/agy`) | 實測 `agy models`、`agy -p --output-format stream-json`、`agy acp`、`--conversation` 恢復、以及 `--settings` 嚴格 `deny` 阻擋 Shell/讀檔皆運作正常 |
+| Anthropic Claude Code (`claude`) | **已安裝且已實機驗證** | `v2.1.333` (`~/.local/bin/claude`) | 實測 `stream-json`、`--system-prompt`、`--effort`、`--tools ""` 與 `sonnet` / `haiku` 皆正常回應 |
+| OpenAI Codex (`codex`) | **已安裝且已實機驗證** | `v0.172.0` (`~/.local/bin/codex`) | 實測 `codex app-server --stdio` 搭配 `gpt-6.2-sol` / `gpt-6-luna` 正常回應。注意：`--sandbox read-only` 僅限制寫入而非主機唯讀隔離，部署時須配合專用低權限 Unix 使用者或容器隔離敏感檔案 |
 
 ---
 

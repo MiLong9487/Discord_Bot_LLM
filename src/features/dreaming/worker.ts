@@ -262,7 +262,7 @@ export class DreamingWorker {
     }
 
     const preferredProvider = (this.config.dreaming.provider || this.providers.getPrimaryProviderId()) as ProviderId;
-    const modelName = this.config.dreaming.model || this.providers.getDefaultModelFor(preferredProvider);
+    const modelName = this.providers.getDreamingModelFor(preferredProvider);
 
     this.db.sqlite
       .prepare(
@@ -462,12 +462,17 @@ export class DreamingWorker {
           systemPrompt,
           userPrompt,
           model,
-          effort: this.config.dreaming.effort,
+          effort: this.providers.getDreamingEffortFor(preferredProvider),
           timeoutMs: 45_000,
           purpose: 'dreaming',
           allowWebSearch: false,
         },
         signal,
+        onFallbackSwitch: (nextProvider) => ({
+          providerSessionId: undefined,
+          model: this.providers.getDreamingModelFor(nextProvider),
+          effort: this.providers.getDreamingEffortFor(nextProvider),
+        }),
       });
       const jsonStr = extractFirstJsonObject(res.text);
       if (!jsonStr) return null;

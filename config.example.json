@@ -29,8 +29,10 @@
       "enabled": true,
       "binary": "agy",
       "mode": "headless",
-      "defaultModel": "gemini-3.8-flash-medium",
-      "defaultEffort": "medium",
+      "defaultModel": "gemini-4-neon-low",
+      "defaultEffort": "low",
+      "dreamingModel": "gemini-4-hydrogen-low",
+      "dreamingEffort": "low",
       "stripApiKeys": true
     },
     "codex": {
@@ -38,13 +40,17 @@
       "binary": "codex",
       "mode": "app-server",
       "defaultModel": "",
-      "defaultEffort": "medium"
+      "defaultEffort": "low",
+      "dreamingModel": "",
+      "dreamingEffort": "low"
     },
     "claude": {
       "enabled": true,
       "binary": "claude",
       "defaultModel": "sonnet",
-      "defaultEffort": "medium"
+      "defaultEffort": "low",
+      "dreamingModel": "haiku",
+      "dreamingEffort": "low"
     }
   },
   "memory": {
@@ -58,7 +64,7 @@
   "dreaming": {
     "enabled": true,
     "provider": "",
-    "model": "gemini-3.8-flash-low",
+    "model": "",
     "effort": "low",
     "messageThreshold": 15,
     "idleMinutes": 20,
@@ -82,7 +88,7 @@
     "perChannelRateLimitPerMin": 12,
     "enableModelDecisionGate": false,
     "decisionGateProvider": "",
-    "decisionGateModel": "gemini-3.8-flash-low",
+    "decisionGateModel": "gemini-4-hydrogen-low",
     "maxBubblesPerReply": 3,
     "bubbleDelayMs": 450
   },
