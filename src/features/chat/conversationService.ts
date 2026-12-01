@@ -331,6 +331,19 @@ export class ConversationService {
             result = await this.deps.coordinator.runExclusive(batch.scope.scopeKey, async signal => {
             const stopTyping = adapter.startTyping?.();
             try {
+                // Re-verify queued batch messages were not forgotten/redacted while waiting in queue
+                const redactedBatchIds = this.deps.archive.getRedactedDiscordMessageIds(
+                    batch.messages.map(m => m.messageId),
+                );
+                const liveMessages =
+                    redactedBatchIds.size > 0
+                        ? batch.messages.filter(m => !redactedBatchIds.has(m.messageId))
+                        : batch.messages;
+                if (liveMessages.length === 0) {
+                    return { sentBubbles: [], silent: true };
+                }
+                const sourceMessageIds = liveMessages.map(m => m.messageId);
+
                 const defaultProvider = this.deps.providerManager.getPrimaryProviderId();
                 const session = this.deps.sessions.getOrCreate(batch.scope, {
                     provider: defaultProvider,
@@ -339,14 +352,14 @@ export class ConversationService {
                 });
                 const turnGeneration = session.generation;
 
-                const participantIds = Array.from(new Set(batch.messages.map(m => m.authorId)));
-                const queryText = batch.messages.map(m => m.content).join('\n');
+                const participantIds = Array.from(new Set(liveMessages.map(m => m.authorId)));
+                const queryText = liveMessages.map(m => m.content).join('\n');
                 const ledger = this.deps.chatter.getOrCreate(batch.scope.scopeKey);
                 const recent = this.deps.archive.getRecentByScope(
                     batch.scope.scopeKey,
                     this.deps.config.memory.workingWindowSize,
                 );
-                const batchMsgIds = new Set(batch.messages.map(m => m.messageId));
+                const batchMsgIds = new Set(sourceMessageIds);
                 const recentAmbient = recent
                     .filter(m => !batchMsgIds.has(m.discordMessageId))
                     .slice(-8);
@@ -402,7 +415,7 @@ export class ConversationService {
 
                 let loadedImages: LoadedImageInput[] = [];
                 if (this.deps.config.tools.readImages) {
-                    const imageRefs = batch.messages.flatMap(m => m.imageAttachments ?? []);
+                    const imageRefs = liveMessages.flatMap(m => m.imageAttachments ?? []);
                     if (imageRefs.length > 0) {
                         loadedImages = await fetchSafeDiscordImages(imageRefs, {
                             maxImages: this.deps.config.tools.maxImagesPerTurn,
@@ -418,7 +431,7 @@ export class ConversationService {
 
                 let loadedMedia: LoadedMediaInput[] = [];
                 if (this.deps.config.tools.readAudio || this.deps.config.tools.readVideo) {
-                    const mediaRefs = batch.messages.flatMap(m => m.mediaAttachments ?? []);
+                    const mediaRefs = liveMessages.flatMap(m => m.mediaAttachments ?? []);
                     if (mediaRefs.length > 0) {
                         loadedMedia = await fetchSafeDiscordMedia(mediaRefs, {
                             allowAudio: this.deps.config.tools.readAudio,
@@ -466,7 +479,7 @@ export class ConversationService {
                             m => `${m.authorName}: ${m.content.slice(0, 200)}`,
                         ),
                         linkedPages: linkedPages.length > 0 ? linkedPages : undefined,
-                        incomingMessages: batch.messages.map(m => ({
+                        incomingMessages: liveMessages.map(m => ({
                             messageId: m.messageId,
                             authorName: m.authorName,
                             authorId: m.authorId,
@@ -559,8 +572,9 @@ export class ConversationService {
                 for (let i = 0; i < formatted.bubbles.length; i++) {
                     if (signal.aborted) break;
                     const bubble = formatted.bubbles[i]!;
+                    const uiReplyTargetId = i === 0 && shouldQuote ? batch.primaryMessageId : undefined;
                     const sentId = await adapter.sendBubble(bubble, {
-                        replyToMessageId: i === 0 && shouldQuote ? batch.primaryMessageId : undefined,
+                        replyToMessageId: uiReplyTargetId,
                     });
                     sentBubbles.push(bubble);
 
@@ -581,6 +595,8 @@ export class ConversationService {
                         });
                     }
 
+                    // Keep Discord UI replyToMessageId strictly separate from DB sourceMessageIds
+                    // so EVERY reply bubble tracks ALL coalesced user source messages for forget cascade.
                     this.deps.archive.append({
                         discordMessageId: persistedMsgId,
                         scope: batch.scope,
@@ -588,7 +604,8 @@ export class ConversationService {
                         authorName: this.deps.config.bot.name,
                         role: 'assistant',
                         content: bubble,
-                        replyToMessageId: i === 0 ? batch.primaryMessageId : undefined,
+                        replyToMessageId: uiReplyTargetId,
+                        sourceMessageIds,
                         createdAt: new Date(this.now()).toISOString(),
                     });
 

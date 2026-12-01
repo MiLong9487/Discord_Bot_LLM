@@ -36,6 +36,7 @@ PRAGMA temp_store = MEMORY;
 14. `audit_logs` — 管理指令、記憶刪除、安全攔截審計日誌
 15. `command_ownership`（Migration `002` + `003`）— 多後端共用 Bot Token 的 Slash Command 所有權、`application_id` 與定義雜湊追蹤
 16. `ai_outbound_messages`（Migration `002`）— 本 AI 後端發出的 Discord 訊息 ID 所有權持久化（避免誤判其他後端訊息之 Reply Trigger）
+17. `message_reply_sources`（Migration `004`）— 紀錄每則歸檔 AI 回覆氣泡對應的全部合併使用者來源訊息 ID（獨立於 Discord UI `reply_to_message_id`，供多氣泡與多來源合併遺忘遮蔽）
 
 ---
 

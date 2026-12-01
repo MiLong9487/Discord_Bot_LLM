@@ -94,4 +94,7 @@ docker run -d \
   - 維運處理方式（無需互動式認領精靈或分散式鎖）：
     1. 若該遠端指令屬於其他共用 Token 的外部後端：設定 `DISCORD_COMMAND_PREFIX`（例如 `ai-`）避開命名衝突即可。
     2. 若確認該遠端指令是本專案舊版所留：先透過 Discord API 或 Developer Portal 刪除該舊遠端指令，再重啟本服務即可重新建立並寫入本地所有權紀錄。
+- **單實例鎖（Lockfile）與剩餘限制**：
+  - 程式內建的 `.bot.lock` 採「先寫入暫存檔再以 POSIX `link()` 原子建立 + `PID:UUID` + inode 核對釋放 + 無法解析之新鎖保守拒刪」設計，無需原生 C++ Addon。
+  - **剩餘限制**：純使用者態檔案鎖在清除陳舊鎖的 `stat/read → unlink` 步驟間仍存在極小理論 TOCTOU 空窗，且不包含跨主機鎖。正式部署建議透過 `systemd` 單實例服務管理；若需核心級排他鎖，亦可在啟動指令外層直接包一層 Linux 內建 `flock`（例如 `ExecStart=/usr/bin/flock -n /opt/discord-bot-llm/data/.bot.flock /usr/bin/node /opt/discord-bot-llm/dist/index.js`）。
 - **異常排查**：透過 Discord `/status` 查看各 Provider 可用性、額度冷卻狀態、待整理訊息數與 FTS5 狀態；所有 Log 為結構化 JSON 並自動遮蔽 Token、憑證與附件 URL Query 簽章。

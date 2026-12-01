@@ -777,4 +777,227 @@ describe('Hardening & Reliability Regression Suite', () => {
 
         await h.cleanup();
     });
+
+    it('Forget cascade covers multi-bubble replies, non-primary coalesced sources, UI vs DB separation, and queued not-yet-started turns', async () => {
+        // 1. Multi-bubble reply to a coalesced multi-source batch:
+        //    msg-primary = "嘿小光你好" (primary), msg-secondary = "我最喜歡吃台東池上便當" (non-primary!)
+        //    Bot replies with TWO bubbles (`bubble-0` and `bubble-1`), both referencing 池上便當.
+        //    Discord UI replyToMessageId is ONLY on bubble 0 (or omitted when not quoting),
+        //    while DB message_reply_sources links BOTH bubbles to BOTH msg-primary and msg-secondary!
+        const multiBubbleProvider = new MockProvider({
+            id: 'codex',
+            responder: () => '哈囉你好呀！\n\n原來你最喜歡吃台東池上便當，那家飯真的超香！',
+        });
+        const h1 = createTestHarness({
+            providers: [multiBubbleProvider],
+            primaryProvider: 'codex',
+            fallbackOrder: ['codex'],
+        });
+        const scope = makeChannelScope('g-multi-bubble', 'c-1');
+        const out = createMemoryAdapter();
+
+        // Archive both coalesced user messages and extract memory from the non-primary message
+        h1.runtime.archive.append({
+            discordMessageId: 'mb-primary',
+            scope,
+            authorId: 'u1',
+            authorName: '阿明',
+            role: 'user',
+            content: '@小光 哈囉',
+            createdAt: new Date(1_700_000_000_000).toISOString(),
+        });
+        h1.runtime.archive.append({
+            discordMessageId: 'mb-secondary',
+            scope,
+            authorId: 'u1',
+            authorName: '阿明',
+            role: 'user',
+            content: '我最喜歡吃台東池上便當',
+            createdAt: new Date(1_700_000_001_000).toISOString(),
+        });
+        h1.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '阿明最喜歡吃台東池上便當',
+            targetScopeKey: `guild:${scope.guildId}`,
+            targetScopeType: 'guild',
+            guildId: scope.guildId,
+            channelId: scope.channelId,
+            ownerUserId: 'u1',
+            relatedUserIds: ['u1'],
+            topics: ['美食'],
+            sourceMessageIds: ['mb-secondary'],
+            epistemicStatus: 'confirmed',
+            importance: 0.85,
+            confidence: 0.9,
+        });
+
+        const batchRes = await h1.runtime.conversation.executeBatchTurn(
+            {
+                scope,
+                intent: 'addressed',
+                primaryMessageId: 'mb-primary',
+                primaryAuthorId: 'u1',
+                primaryAnchorSeq: 1,
+                foldedCount: 0,
+                messages: [
+                    {
+                        messageId: 'mb-primary',
+                        authorId: 'u1',
+                        authorName: '阿明',
+                        content: '@小光 哈囉',
+                        atMs: 1_700_000_000_000,
+                        anchorSeq: 1,
+                        intent: 'addressed',
+                    },
+                    {
+                        messageId: 'mb-secondary',
+                        authorId: 'u1',
+                        authorName: '阿明',
+                        content: '我最喜歡吃台東池上便當',
+                        atMs: 1_700_000_001_000,
+                        anchorSeq: 2,
+                        intent: 'addressed',
+                    },
+                ],
+            },
+            out.adapter,
+        );
+
+        // Verify 2 distinct bubbles were sent and bubble-1 has NO Discord UI replyToMessageId
+        expect(batchRes.sentBubbles).toHaveLength(2);
+        expect(out.sent[1]!.replyToMessageId).toBeUndefined();
+        expect(h1.runtime.conversation.buildHandoffSummary(scope)).toContain('台東池上便當');
+
+        // Forget the NON-PRIMARY coalesced message's memory -> BOTH bubbles must be redacted from Handoff!
+        executeMemoryForget(
+            h1.runtime,
+            { userId: 'u1', isGuildAdmin: false, adminUserIds: [] },
+            scope,
+            '台東池上便當',
+        );
+        const handoffAfterForget = h1.runtime.conversation.buildHandoffSummary(scope);
+        expect(handoffAfterForget).not.toContain('台東池上便當');
+        expect(handoffAfterForget).not.toContain('哈囉你好呀');
+        await h1.cleanup();
+
+        // 2. Queued (not-yet-started) chat turn behind an active turn MUST NOT start or re-introduce forgotten content!
+        let releaseTurn1!: () => void;
+        let turn1Started!: () => void;
+        const turn1Gate = new Promise<void>(r => {
+            turn1Started = r;
+        });
+        const observedPrompts: string[] = [];
+        const blockingProvider = new MockProvider({
+            id: 'codex',
+            responder: async (req) => {
+                observedPrompts.push(req.userPrompt);
+                if (observedPrompts.length === 1) {
+                    turn1Started();
+                    await new Promise<void>(r => {
+                        releaseTurn1 = r;
+                    });
+                }
+                return '回覆';
+            },
+        });
+        const h2 = createTestHarness({
+            providers: [blockingProvider],
+            primaryProvider: 'codex',
+            fallbackOrder: ['codex'],
+        });
+        const qScope = makeChannelScope('g-queued-forget', 'c-1');
+        const qOut = createMemoryAdapter();
+
+        // Start Turn 1 (active) BEFORE Turn 2 arrives
+        const pTurn1 = h2.runtime.conversation.executeBatchTurn(
+            {
+                scope: qScope,
+                intent: 'addressed',
+                primaryMessageId: 'qf-1',
+                primaryAuthorId: 'u1',
+                primaryAnchorSeq: 1,
+                foldedCount: 0,
+                messages: [
+                    {
+                        messageId: 'qf-1',
+                        authorId: 'u1',
+                        authorName: '阿明',
+                        content: '先聊別的',
+                        atMs: 1_700_000_000_000,
+                        anchorSeq: 1,
+                        intent: 'addressed',
+                    },
+                ],
+            },
+            qOut.adapter,
+        );
+        await turn1Gate;
+
+        // Turn 2 arrives while Turn 1 is active: archived, extracted, and queued behind Turn 1 in SessionCoordinator!
+        h2.runtime.archive.append({
+            discordMessageId: 'qf-2',
+            scope: qScope,
+            authorId: 'u1',
+            authorName: '阿明',
+            role: 'user',
+            content: '秘密座標澎湖七美雙心石滬',
+            createdAt: new Date(1_700_000_002_000).toISOString(),
+        });
+        h2.runtime.memoryStore.ingestCandidate(qScope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '阿明想去澎湖七美雙心石滬',
+            targetScopeKey: qScope.scopeKey,
+            targetScopeType: qScope.scopeType,
+            guildId: qScope.guildId,
+            channelId: qScope.channelId,
+            ownerUserId: 'u1',
+            relatedUserIds: ['u1'],
+            topics: ['旅遊'],
+            sourceMessageIds: ['qf-2'],
+            epistemicStatus: 'confirmed',
+            importance: 0.9,
+            confidence: 0.9,
+        });
+
+        const pTurn2 = h2.runtime.conversation.executeBatchTurn(
+            {
+                scope: qScope,
+                intent: 'addressed',
+                primaryMessageId: 'qf-2',
+                primaryAuthorId: 'u1',
+                primaryAnchorSeq: 2,
+                foldedCount: 0,
+                messages: [
+                    {
+                        messageId: 'qf-2',
+                        authorId: 'u1',
+                        authorName: '阿明',
+                        content: '秘密座標澎湖七美雙心石滬',
+                        atMs: 1_700_000_002_000,
+                        anchorSeq: 2,
+                        intent: 'addressed',
+                    },
+                ],
+            },
+            qOut.adapter,
+        );
+
+        // Run /memory forget while Turn 1 is active and Turn 2 is queued!
+        executeMemoryForget(
+            h2.runtime,
+            { userId: 'u1', isGuildAdmin: false, adminUserIds: [] },
+            qScope,
+            '雙心石滬',
+        );
+        releaseTurn1();
+        await Promise.all([pTurn1, pTurn2]);
+
+        // Queued Turn 2 MUST NEVER have reached the provider or sent any bubble!
+        expect(observedPrompts).toHaveLength(1);
+        expect(observedPrompts[0]).not.toContain('雙心石滬');
+        expect(qOut.sent).toHaveLength(0);
+        await h2.cleanup();
+    });
 });

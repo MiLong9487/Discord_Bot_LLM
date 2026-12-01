@@ -1,3 +1,4 @@
+import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -220,12 +221,95 @@ describe('Bootstrap Lifecycle, Graceful Shutdown, Restart & Process Reaping', ()
             releaseRecovered();
             expect(fs.existsSync(lockPath)).toBe(false);
 
-            // 4. Corrupted / empty lockfile from sudden crash is recovered cleanly
+            // 4. Conservative grace window: fresh empty/unparseable lockfile is NOT deleted
+            fs.writeFileSync(lockPath, '', 'utf8');
+            expect(() => acquireLockfile(tmpDir, { staleUnparseableGraceMs: 5_000 })).toThrow(ConfigurationError);
+            expect(fs.existsSync(lockPath)).toBe(true);
+
+            // 5. Expired corrupted lockfile past grace window IS recovered cleanly
+            const past = new Date(Date.now() - 10_000);
             fs.writeFileSync(lockPath, 'not-a-valid-pid', 'utf8');
-            const releaseFromCorrupt = acquireLockfile(tmpDir);
+            fs.utimesSync(lockPath, past, past);
+            const releaseFromCorrupt = acquireLockfile(tmpDir, { staleUnparseableGraceMs: 1_000 });
             expect(fs.existsSync(lockPath)).toBe(true);
             releaseFromCorrupt();
             expect(fs.existsSync(lockPath)).toBe(false);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it('Lockfile arbitrates real concurrent multi-process startup races (clean dir & stale dead-PID lock)', async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-lock-mp-'));
+        const lockDir = path.join(tmpDir, 'data');
+        const bundledLockfile = path.join(tmpDir, 'lockfile.mjs');
+        const workerScript = path.join(tmpDir, 'contender.mjs');
+        try {
+            // Bundle the exact src/app/lockfile.ts once so all child Node processes start rapidly & race tightly
+            const esbuildBin = path.resolve(process.cwd(), 'node_modules/.bin/esbuild');
+            execFileSync(esbuildBin, [
+                path.resolve(process.cwd(), 'src/app/lockfile.ts'),
+                '--bundle',
+                '--platform=node',
+                '--format=esm',
+                `--outfile=${bundledLockfile}`,
+            ]);
+
+            fs.writeFileSync(
+                workerScript,
+                `
+import { acquireLockfile } from ${JSON.stringify(bundledLockfile)};
+const dir = process.argv[2];
+const holdMs = Number(process.argv[3] || 250);
+try {
+    const release = acquireLockfile(dir);
+    process.stdout.write('WIN:' + process.pid + '\\n');
+    setTimeout(() => {
+        release();
+        process.exit(0);
+    }, holdMs);
+} catch (err) {
+    process.stdout.write('LOSE:' + (err?.name || 'Error') + '\\n');
+    process.exit(2);
+}
+`,
+                'utf8',
+            );
+
+            const runRace = async (contenders: number) => {
+                const procs = Array.from({ length: contenders }, () =>
+                    new Promise<{ code: number | null; out: string }>((resolve) => {
+                        const child = spawn(process.execPath, [workerScript, lockDir, '300'], {
+                            stdio: ['ignore', 'pipe', 'pipe'],
+                        });
+                        let out = '';
+                        child.stdout.on('data', (chunk: Buffer) => {
+                            out += chunk.toString('utf8');
+                        });
+                        child.on('close', (code) => resolve({ code, out: out.trim() }));
+                    }),
+                );
+                return Promise.all(procs);
+            };
+
+            // Race 1: 6 real OS processes race on a fresh directory -> EXACTLY 1 wins, 5 lose cleanly
+            const race1 = await runRace(6);
+            expect(race1.filter(r => r.out.startsWith('WIN:'))).toHaveLength(1);
+            expect(race1.filter(r => r.out === 'LOSE:ConfigurationError')).toHaveLength(5);
+            expect(fs.existsSync(path.join(lockDir, '.bot.lock'))).toBe(false);
+
+            // Race 2: 6 real OS processes race against a stale dead-PID lockfile -> EXACTLY 1 recovers & wins
+            fs.mkdirSync(lockDir, { recursive: true });
+            fs.writeFileSync(path.join(lockDir, '.bot.lock'), '99999999:stale-owner\n', 'utf8');
+            const race2 = await runRace(6);
+            expect(race2.filter(r => r.out.startsWith('WIN:'))).toHaveLength(1);
+            expect(race2.filter(r => r.out === 'LOSE:ConfigurationError')).toHaveLength(5);
+            expect(fs.existsSync(path.join(lockDir, '.bot.lock'))).toBe(false);
+
+            // After winner releases cleanly, a fresh contender acquires immediately
+            const releaseAfter = acquireLockfile(lockDir);
+            expect(fs.existsSync(path.join(lockDir, '.bot.lock'))).toBe(true);
+            releaseAfter();
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }

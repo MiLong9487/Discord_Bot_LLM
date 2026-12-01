@@ -28,7 +28,10 @@ export interface AppendMessageInput {
   authorName: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  /** Discord UI reply target (only set when the Discord message actually quotes another message). */
   replyToMessageId?: string;
+  /** Internal source user message IDs that produced this assistant bubble (supports multi-bubble & coalesced batches). */
+  sourceMessageIds?: string[];
   mentionedUserIds?: string[];
   wasAddressed?: boolean;
   retentionDays?: number;
@@ -46,31 +49,47 @@ export class ConversationArchive {
     const retentionDays = input.retentionDays ?? this.defaultRetentionDays;
     const expiresAt = new Date(Date.parse(createdAt) + retentionDays * 86_400_000).toISOString();
 
-    const result = this.db.sqlite
-      .prepare(
-        `INSERT OR IGNORE INTO messages
-         (discord_message_id, scope_key, scope_type, guild_id, channel_id, thread_id, author_id, author_name, role, content, reply_to_message_id, mentioned_user_ids, was_addressed, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.discordMessageId,
-        input.scope.scopeKey,
-        input.scope.scopeType,
-        input.scope.guildId ?? null,
-        input.scope.channelId ?? null,
-        input.scope.threadId ?? null,
-        input.authorId,
-        input.authorName,
-        input.role,
-        input.content,
-        input.replyToMessageId ?? null,
-        JSON.stringify(input.mentionedUserIds ?? []),
-        input.wasAddressed ? 1 : 0,
-        expiresAt,
-        createdAt,
-      );
+    return this.db.transaction(() => {
+      const result = this.db.sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO messages
+           (discord_message_id, scope_key, scope_type, guild_id, channel_id, thread_id, author_id, author_name, role, content, reply_to_message_id, mentioned_user_ids, was_addressed, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.discordMessageId,
+          input.scope.scopeKey,
+          input.scope.scopeType,
+          input.scope.guildId ?? null,
+          input.scope.channelId ?? null,
+          input.scope.threadId ?? null,
+          input.authorId,
+          input.authorName,
+          input.role,
+          input.content,
+          input.replyToMessageId ?? null,
+          JSON.stringify(input.mentionedUserIds ?? []),
+          input.wasAddressed ? 1 : 0,
+          expiresAt,
+          createdAt,
+        );
 
-    return Number(result.changes) > 0;
+      const inserted = Number(result.changes) > 0;
+      if (inserted && input.role === 'assistant' && input.sourceMessageIds && input.sourceMessageIds.length > 0) {
+        const linkStmt = this.db.sqlite.prepare(
+          `INSERT OR IGNORE INTO message_reply_sources
+           (assistant_discord_message_id, source_discord_message_id)
+           VALUES (?, ?)`,
+        );
+        for (const srcId of input.sourceMessageIds) {
+          if (srcId) {
+            linkStmt.run(input.discordMessageId, srcId);
+          }
+        }
+      }
+
+      return inserted;
+    });
   }
 
   public getRecentByScope(scopeKey: string, limit = 16): ArchivedMessage[] {
@@ -136,28 +155,70 @@ export class ConversationArchive {
       .run(dreamedAt, ...messageIds);
   }
 
+  public getRedactedDiscordMessageIds(discordMessageIds: string[]): Set<string> {
+    if (discordMessageIds.length === 0) return new Set();
+    const placeholders = discordMessageIds.map(() => '?').join(',');
+    const rows = this.db.sqlite
+      .prepare(
+        `SELECT discord_message_id FROM messages
+         WHERE discord_message_id IN (${placeholders}) AND deleted_at IS NOT NULL`,
+      )
+      .all(...discordMessageIds) as Array<{ discord_message_id: string }>;
+    return new Set(rows.map((r) => String(r.discord_message_id)));
+  }
+
   public redactByDiscordMessageIds(discordMessageIds: string[]): number {
     if (discordMessageIds.length === 0) return 0;
     const placeholders = discordMessageIds.map(() => '?').join(',');
-    const res = this.db.sqlite
-      .prepare(
-        `UPDATE messages
-         SET content = '[deleted by user]', deleted_at = ?
-         WHERE deleted_at IS NULL
-           AND (
-             discord_message_id IN (${placeholders})
-             OR (role = 'assistant' AND reply_to_message_id IN (${placeholders}))
-           )`,
-      )
-      .run(new Date().toISOString(), ...discordMessageIds, ...discordMessageIds);
-    return Number(res.changes);
+    const nowIso = new Date().toISOString();
+    return this.db.transaction(() => {
+      const res = this.db.sqlite
+        .prepare(
+          `UPDATE messages
+           SET content = '[deleted by user]', deleted_at = ?
+           WHERE deleted_at IS NULL
+             AND (
+               discord_message_id IN (${placeholders})
+               OR (role = 'assistant' AND reply_to_message_id IN (${placeholders}))
+               OR (
+                 role = 'assistant'
+                 AND discord_message_id IN (
+                   SELECT assistant_discord_message_id
+                   FROM message_reply_sources
+                   WHERE source_discord_message_id IN (${placeholders})
+                 )
+               )
+             )`,
+        )
+        .run(nowIso, ...discordMessageIds, ...discordMessageIds, ...discordMessageIds);
+      this.db.sqlite
+        .prepare(
+          `DELETE FROM message_reply_sources
+           WHERE source_discord_message_id IN (${placeholders})`,
+        )
+        .run(...discordMessageIds);
+      return Number(res.changes);
+    });
   }
 
   public pruneExpired(nowIso = new Date().toISOString()): number {
-    const res = this.db.sqlite
-      .prepare(`DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at < ?`)
-      .run(nowIso);
-    return Number(res.changes);
+    return this.db.transaction(() => {
+      this.db.sqlite
+        .prepare(
+          `DELETE FROM message_reply_sources
+           WHERE assistant_discord_message_id IN (
+             SELECT discord_message_id FROM messages WHERE expires_at IS NOT NULL AND expires_at < ?
+           )
+           OR source_discord_message_id IN (
+             SELECT discord_message_id FROM messages WHERE expires_at IS NOT NULL AND expires_at < ?
+           )`,
+        )
+        .run(nowIso, nowIso);
+      const res = this.db.sqlite
+        .prepare(`DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at < ?`)
+        .run(nowIso);
+      return Number(res.changes);
+    });
   }
 }
 
