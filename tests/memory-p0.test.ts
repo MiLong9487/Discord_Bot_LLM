@@ -1100,3 +1100,197 @@ describe('v0.4 P0-C: Native SQLite FTS5 CJK Bigram Index, Migration 006 Backfill
         await h.cleanup();
     });
 });
+
+describe('v0.4 P0-D: Delta Ledger Ordering Fix (Filter Before Top-K/Budget, Commit Only Packed Items)', () => {
+    it('Surfaces updated/lower-ranked eligible memories under saturated topK without prematurely committing truncated items or backfilling unrelated noise', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p0d', 'c-1');
+        h.runtime.profiles.touchUser(scope, 'u-lin', '小林');
+
+        // Seed 5 relevant coffee/drink memories for 小林 with descending importance (topK will be 3)
+        const drinkItems = [
+            { text: '小林：每天早上一定喝無糖黑咖啡提神', imp: 0.95, msg: 'd-1' },
+            { text: '小林：最近很愛買衣索比亞淺焙咖啡豆自己手沖', imp: 0.90, msg: 'd-2' },
+            { text: '小林：下午寫程式通常會泡冰美式咖啡', imp: 0.85, msg: 'd-3' },
+            { text: '小林：週末會去巷口咖啡廳點燕麥拿鐵咖啡', imp: 0.70, msg: 'd-4' },
+            { text: '小林：不加糖的冰滴咖啡也偶爾會喝', imp: 0.65, msg: 'd-5' },
+        ];
+        const drinkIds: string[] = [];
+        for (const item of drinkItems) {
+            const res = h.runtime.memoryStore.ingestCandidate(scope, {
+                tier: 'semantic',
+                category: 'preference',
+                content: item.text,
+                targetScopeKey: 'guild:g-p0d',
+                targetScopeType: 'guild',
+                guildId: 'g-p0d',
+                ownerUserId: 'u-lin',
+                relatedUserIds: ['u-lin'],
+                topics: ['飲料'],
+                sourceMessageIds: [item.msg],
+                epistemicStatus: 'confirmed',
+                importance: item.imp,
+                confidence: 0.9,
+            });
+            drinkIds.push(res.memory!.id);
+        }
+
+        // Seed 5 completely unrelated high-importance memories that MUST NEVER backfill topK!
+        for (let i = 0; i < 5; i++) {
+            h.runtime.memoryStore.ingestCandidate(scope, {
+                tier: 'semantic',
+                category: 'fact',
+                content: `其他群友紀錄${i}：討論天文望遠鏡赤道儀與觀星腳架品牌`,
+                targetScopeKey: 'guild:g-p0d',
+                targetScopeType: 'guild',
+                guildId: 'g-p0d',
+                ownerUserId: `u-other-${i}`,
+                relatedUserIds: [`u-other-${i}`],
+                topics: ['天文'],
+                sourceMessageIds: [`u-msg-${i}`],
+                epistemicStatus: 'explicit',
+                importance: 0.98,
+                confidence: 0.98,
+            });
+        }
+
+        // Turn 1 (gen=1, topK=3): injects top 3 relevant coffee memories ONLY
+        const t1 = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小林平常都喝什麼咖啡？',
+            askerUserIds: ['u-asker'],
+            topK: 3,
+            sessionGeneration: 1,
+            useDeltaLedger: true,
+        });
+        expect(t1).toHaveLength(3);
+        expect(t1.every((r) => drinkIds.includes(r.memory.id))).toBe(true);
+        const t1Ids = new Set(t1.map((r) => r.memory.id));
+
+        // Update #4 (lower-ranked memory outside Turn 1's topK!) with a fresher updated_at
+        h.runtime.db.sqlite
+            .prepare('UPDATE memories SET content = ?, updated_at = ? WHERE id = ?')
+            .run('小林：週末改成去新開的咖啡廳點西西里檸檬咖啡', '2026-10-20T12:00:00.000Z', drinkIds[3]!);
+
+        // Turn 2 (same gen=1, topK=3): MUST surface the updated #4 and unseen #5 (NEVER blocked by already-seen #1-#3!)
+        // and MUST NOT backfill any unrelated astronomy memories!
+        const t2 = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小林平常都喝什麼咖啡？',
+            askerUserIds: ['u-asker'],
+            topK: 3,
+            sessionGeneration: 1,
+            useDeltaLedger: true,
+        });
+        expect(t2).toHaveLength(2);
+        expect(t2.some((r) => r.memory.id === drinkIds[3])).toBe(true);
+        expect(t2.every((r) => drinkIds.includes(r.memory.id) && !t1Ids.has(r.memory.id))).toBe(true);
+
+        // Turn 3 (same gen=1): all 5 relevant memories are now committed -> MUST return [] (zero unrelated backfill!)
+        const t3 = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小林平常都喝什麼咖啡？',
+            askerUserIds: ['u-asker'],
+            topK: 3,
+            sessionGeneration: 1,
+            useDeltaLedger: true,
+        });
+        expect(t3).toHaveLength(0);
+
+        await h.cleanup();
+    });
+
+    it('Respects budgetChars truncation without falsely marking omitted items seen, and honors deferLedgerCommit & generation reset', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p0d2', 'c-1');
+        h.runtime.profiles.touchUser(scope, 'u-mei', '小美');
+
+        for (let i = 1; i <= 3; i++) {
+            h.runtime.memoryStore.ingestCandidate(scope, {
+                tier: 'semantic',
+                category: 'preference',
+                content: `小美旅遊備忘第${i}項：安排大阪京都五天四夜自由行美食與地鐵行程`,
+                targetScopeKey: 'guild:g-p0d2',
+                targetScopeType: 'guild',
+                guildId: 'g-p0d2',
+                ownerUserId: 'u-mei',
+                relatedUserIds: ['u-mei'],
+                topics: ['旅遊'],
+                sourceMessageIds: [`b-${i}`],
+                epistemicStatus: 'confirmed',
+                importance: 0.9 - i * 0.05,
+                confidence: 0.9,
+            });
+        }
+
+        // Tight budgetChars=95 fits ONLY 1 item per turn (overhead 40 + ~35 chars = 75 <= 95, 2 items = 150 > 95)
+        // 1. deferLedgerCommit=true MUST NOT mutate the ledger
+        const deferred1 = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小美大阪旅遊行程安排了什麼？',
+            budgetChars: 95,
+            topK: 5,
+            sessionGeneration: 1,
+            useDeltaLedger: true,
+            deferLedgerCommit: true,
+        });
+        expect(deferred1).toHaveLength(1);
+        const deferred2 = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小美大阪旅遊行程安排了什麼？',
+            budgetChars: 95,
+            topK: 5,
+            sessionGeneration: 1,
+            useDeltaLedger: true,
+            deferLedgerCommit: true,
+        });
+        expect(deferred2.map((r) => r.memory.id)).toEqual(deferred1.map((r) => r.memory.id));
+
+        // 2. Commit Turn 1 explicitly -> Turn 2 gets item #2, Turn 3 gets item #3, Turn 4 gets []
+        h.runtime.retriever.ledger.commit(scope.scopeKey, 1, deferred1);
+        const turn2 = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小美大阪旅遊行程安排了什麼？',
+            budgetChars: 95,
+            topK: 5,
+            sessionGeneration: 1,
+            useDeltaLedger: true,
+        });
+        expect(turn2).toHaveLength(1);
+        expect(turn2[0]!.memory.id).not.toBe(deferred1[0]!.memory.id);
+
+        const turn3 = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小美大阪旅遊行程安排了什麼？',
+            budgetChars: 95,
+            topK: 5,
+            sessionGeneration: 1,
+            useDeltaLedger: true,
+        });
+        expect(turn3).toHaveLength(1);
+        expect(new Set([deferred1[0]!.memory.id, turn2[0]!.memory.id, turn3[0]!.memory.id]).size).toBe(3);
+
+        const turn4 = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小美大阪旅遊行程安排了什麼？',
+            budgetChars: 95,
+            topK: 5,
+            sessionGeneration: 1,
+            useDeltaLedger: true,
+        });
+        expect(turn4).toHaveLength(0);
+
+        // 3. Session generation increment (e.g. /reset, provider fallback, persona revision) re-injects all 3 cleanly
+        const afterReset = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小美大阪旅遊行程安排了什麼？',
+            budgetChars: 1000,
+            topK: 5,
+            sessionGeneration: 2,
+            useDeltaLedger: true,
+        });
+        expect(afterReset).toHaveLength(3);
+
+        await h.cleanup();
+    });
+});

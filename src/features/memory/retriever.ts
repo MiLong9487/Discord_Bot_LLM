@@ -636,21 +636,34 @@ export class MemoryRetriever {
 
     scored.sort((a, b) => b.score - a.score);
 
+    // Optional Delta Ledger filtering BEFORE Top-K & Context Budget packing (non-mutating):
+    // - Prevents already-seen Top-K items from crowding out updated or newly-relevant unseen items.
+    // - Cannot backfill unrelated noise because `scored` contains ONLY eligible candidates.
+    // - Defers committing until AFTER packing so truncated unseen items (#K+1..) are never falsely marked seen.
+    const useDelta = options.useDeltaLedger ?? this.defaults.enableDeltaLedger;
+    const deferCommit = Boolean(options.deferLedgerCommit);
+    const hasDeltaGeneration = useDelta && options.sessionGeneration !== undefined;
+    const candidatesForPacking = hasDeltaGeneration
+      ? this.ledger.filterDelta(options.scope.scopeKey, options.sessionGeneration!, scored, {
+          commit: false,
+        })
+      : scored;
+
     // Apply Top-K and strict Context Budget packing (even the first item respects budgetChars)
-    const packed: RetrievedMemory[] = [];
+    const finalItems: RetrievedMemory[] = [];
     let usedChars = 0;
     const overheadPerItem = 40;
-    for (const item of scored) {
-      if (packed.length >= topK) break;
+    for (const item of candidatesForPacking) {
+      if (finalItems.length >= topK) break;
       const lineLen = item.memory.content.length + overheadPerItem;
       if (usedChars + lineLen > budgetChars) {
-        if (packed.length === 0) {
+        if (finalItems.length === 0) {
           const maxContentChars = Math.max(24, budgetChars - overheadPerItem);
           const clippedContent =
             item.memory.content.length > maxContentChars
               ? `${item.memory.content.slice(0, maxContentChars - 1)}…`
               : item.memory.content;
-          packed.push({
+          finalItems.push({
             ...item,
             memory: { ...item.memory, content: clippedContent },
           });
@@ -658,19 +671,14 @@ export class MemoryRetriever {
         }
         continue;
       }
-      packed.push(item);
+      finalItems.push(item);
       usedChars += lineLen;
     }
 
-    // Optional delta ledger per session generation
-    const useDelta = options.useDeltaLedger ?? this.defaults.enableDeltaLedger;
-    const deferCommit = Boolean(options.deferLedgerCommit);
-    const finalItems =
-      useDelta && options.sessionGeneration !== undefined
-        ? this.ledger.filterDelta(options.scope.scopeKey, options.sessionGeneration, packed, {
-            commit: !deferCommit,
-          })
-        : packed;
+    // Commit ONLY actually packed & returned items to Delta Ledger when commit is not deferred
+    if (hasDeltaGeneration && !deferCommit) {
+      this.ledger.commit(options.scope.scopeKey, options.sessionGeneration!, finalItems);
+    }
 
     // Re-sort chronologically so the model reads timeline coherently
     finalItems.sort((a, b) => a.memory.createdAt.localeCompare(b.memory.createdAt));
