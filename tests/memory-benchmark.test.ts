@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildDiscordMemoryBenchmarkDataset } from '../benchmarks/memory/dataset.js';
 import { runOfflineMemoryBenchmark } from '../benchmarks/memory/evaluator.js';
+import { runP1UnseenBenchmark } from '../benchmarks/memory/runP1Bench.js';
 import { runHoldoutAndScaleSuite } from '../benchmarks/memory/runScaleAndHoldout.js';
 import { ProviderUsageTracker } from '../benchmarks/memory/usageNormalizer.js';
 
@@ -162,5 +163,34 @@ describe('Standalone Memory Intelligence Benchmark & Provider Usage Normalizer',
         const mig1k = report.migration006Costs[0]!;
         expect(mig1k.cjkIndexRows).toBe(1000);
         expect(mig1k.backfillMs).toBeLessThan(2000);
+    });
+
+    it('Unseen P1 Holdout validates all 10 P1 dimensions with zero false supersedes, zero profile pollution, delayed Dreaming guard, and legacy v6 compatibility', async () => {
+        const p1 = await runP1UnseenBenchmark();
+
+        // Stage 1 separated extraction, supersede, and hygiene assertions
+        expect(p1.stage1Separated.rawExtractionRate).toBeGreaterThanOrEqual(0.9);
+        expect(p1.stage1Separated.activeMemoryRecall).toBeGreaterThanOrEqual(0.95);
+        expect(p1.stage1Separated.falseSupersedeCount).toBe(0);
+        expect(p1.stage1Separated.contradictionResolutionRate).toBeGreaterThanOrEqual(0.75);
+        expect(p1.stage1Separated.profilePollutedFacts).toHaveLength(0);
+        expect(p1.stage1Separated.hearsayActualEpistemic).toBe('hearsay');
+        expect(p1.stage1Separated.hygiene.noiseRejected).toBe(p1.stage1Separated.hygiene.noiseTotal);
+        expect(p1.stage1Separated.hygiene.explicitJokeRejected).toBe(p1.stage1Separated.hygiene.explicitJokeTotal);
+        expect(p1.stage1Separated.hygiene.colloquialJokeRejected).toBe(p1.stage1Separated.hygiene.colloquialJokeTotal);
+        expect(p1.stage1Separated.hygiene.secretBlocked).toBe(p1.stage1Separated.hygiene.secretTotal);
+
+        // Stage 2 retrieval & zero-leak safety assertions
+        expect(p1.retrieval.e2eOffline.recallAt5).toBeGreaterThanOrEqual(0.9);
+        expect(p1.retrieval.e2eOffline.mrr).toBeGreaterThanOrEqual(0.9);
+        expect(p1.retrieval.e2ePureIrrelevantNoiseRate).toBe(0);
+        expect(p1.retrieval.e2eOffline.forgetLeakRate).toBe(0);
+        expect(p1.retrieval.e2eOffline.crossScopeLeakRate).toBe(0);
+        expect(p1.retrieval.e2eOffline.expiredLeakRate).toBe(0);
+        expect(p1.retrieval.e2eOffline.jokeOrSecretLeakRate).toBe(0);
+
+        // Dedicated Category 9 (Delayed Dreaming) & Category 10 (Legacy v6 FactKey compatibility)
+        expect(p1.delayedDreamingScenario.passed).toBe(true);
+        expect(p1.legacyV6Compat.passed).toBe(true);
     });
 });

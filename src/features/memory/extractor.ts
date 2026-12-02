@@ -26,6 +26,7 @@ export interface ExtractionInput {
 
 interface SemanticClause {
   text: string;
+  sentenceIdx: number;
   activeSubject: 'self' | 'other';
   inConditional: boolean;
   isQuotedOrReported: boolean;
@@ -250,6 +251,7 @@ function splitSemanticClauses(raw: string): SemanticClause[] {
 
     result.push({
       text,
+      sentenceIdx: item.sentenceIdx,
       activeSubject,
       inConditional,
       isQuotedOrReported,
@@ -275,6 +277,7 @@ function coalesceSameDomainSwitchClauses(clauses: SemanticClause[]): SemanticCla
 
     if (
       next &&
+      cur.sentenceIdx === next.sentenceIdx &&
       cur.activeSubject === 'self' &&
       next.activeSubject === 'self' &&
       !cur.inConditional &&
@@ -286,10 +289,11 @@ function coalesceSameDomainSwitchClauses(clauses: SemanticClause[]): SemanticCla
     ) {
       const curAbandoned = extractAbandonedSubjects(cur.text);
       const nextAbandoned = extractAbandonedSubjects(next.text);
-      const curHasSwitch = SWITCH_REPLACEMENT_RE.test(cur.text);
-      const nextHasSwitch = SWITCH_REPLACEMENT_RE.test(next.text);
+      const curHasSwitch = SWITCH_REPLACEMENT_RE.test(cur.text) || OCCUPATION_TRANSITION_RE.test(cur.text);
+      const nextHasSwitch = SWITCH_REPLACEMENT_RE.test(next.text) || OCCUPATION_TRANSITION_RE.test(next.text);
       const curDomain = inferPreferenceDomain(cur.text);
       const nextDomain = inferPreferenceDomain(next.text);
+      const isNextAbandonedRole = /不再(?:做|當)|不做|不當/.test(next.text);
 
       // Case A: abandoned clause followed by positive replacement in same domain (e.g. "早就退坑不玩原神了" + "最近都在玩薩爾達")
       const isAbandonedThenNew =
@@ -297,12 +301,14 @@ function coalesceSameDomainSwitchClauses(clauses: SemanticClause[]): SemanticCla
         nextAbandoned.length === 0 &&
         curDomain === nextDomain &&
         curDomain !== 'general';
-      // Case B: switch clause followed by explicit abandoned clause (e.g. "改喝燕麥拿鐵" + "戒掉珍奶了", or "改用 Zed" + "早就不用 Atom")
+      // Case B: switch/transition clause followed by explicit abandoned clause in same sentence & compatible family
       const isNewThenAbandoned =
         curHasSwitch &&
         nextAbandoned.length > 0 &&
-        (curDomain === nextDomain || nextDomain === 'general');
-      // Case C: explicit transition followed by abandoned old role (e.g. "改用 Zed 編輯器" + "早就不用 Atom")
+        (isNextAbandonedRole
+          ? OCCUPATION_TRANSITION_RE.test(cur.text)
+          : !OCCUPATION_TRANSITION_RE.test(cur.text) && (curDomain === nextDomain || nextDomain === 'general'));
+      // Case C: two switch clauses in the same non-general domain
       const isSwitchPair =
         isAbandonedThenNew ||
         isNewThenAbandoned ||
@@ -318,7 +324,7 @@ function coalesceSameDomainSwitchClauses(clauses: SemanticClause[]): SemanticCla
       }
     }
 
-    // Also attach a trailing standalone abandoned clause to the preceding same-domain switch clause
+    // Also attach a trailing standalone abandoned clause to a preceding same-sentence, same-domain switch clause
     // (handles "其實我現在改喝無糖燕麥拿鐵了，手沖淺焙也很愛，戒掉珍奶了" where a middle clause sits in between!)
     const curAbandoned = extractAbandonedSubjects(cur.text);
     if (
@@ -329,11 +335,16 @@ function coalesceSameDomainSwitchClauses(clauses: SemanticClause[]): SemanticCla
       !/喜歡|愛喝|愛吃|愛玩|改喝|改吃|改用|改玩|偏好/.test(cur.text)
     ) {
       const curDomain = inferPreferenceDomain(cur.text);
+      const isAbandonedRole = /不再(?:做|當)|不做|不當/.test(cur.text);
       const prevSwitchIdx = merged.findIndex(
         (prev) =>
+          prev.sentenceIdx === cur.sentenceIdx &&
           prev.activeSubject === 'self' &&
-          SWITCH_REPLACEMENT_RE.test(prev.text) &&
-          (inferPreferenceDomain(prev.text) === curDomain || curDomain === 'general'),
+          (isAbandonedRole
+            ? OCCUPATION_TRANSITION_RE.test(prev.text)
+            : SWITCH_REPLACEMENT_RE.test(prev.text) &&
+              !OCCUPATION_TRANSITION_RE.test(prev.text) &&
+              (inferPreferenceDomain(prev.text) === curDomain || curDomain === 'general')),
       );
       if (prevSwitchIdx !== -1) {
         merged[prevSwitchIdx] = {
@@ -575,7 +586,7 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
 
     // 4. Stable / structured personal facts (location, occupation, pet, birthday)
     const locMatch =
-      /(?:(?:^|我|而且|另外|還有|此外|不過|但)(?:我)?(?:最近|這個月|上個月|上週|這週|這陣子|現在|目前|今天|昨天|已經|剛|真的|其實|後來|以前|曾經|老家|下週|目前暫時|也){0,4})(?:住在|搬到|搬去|遷到|遷去|定居(?:在)?|目前在|現在在|出差去|暫住在|以前住過|曾經住在|老家在)\s*([^\s，,。！!？?；;]{2,20})/.exec(
+      /(?:(?:^|我|而且|另外|還有|此外|不過|但)(?:我)?(?:最近|這個月|上個月|上週|這週|這陣子|現在|目前|今天|昨天|已經|剛剛|剛|正式|終於|真的|其實|後來|以前|曾經|老家|下週|目前暫時|也){0,4})(?:住在|搬到|搬去|遷到|遷去|定居(?:在)?|目前在|現在在|出差去|暫住在|以前住過|曾經住在|老家在)\s*([^\s，,。！!？?；;]{2,20})/.exec(
         text,
       );
     if (locMatch?.[1]) {
@@ -619,7 +630,7 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
     }
 
     const occMatch =
-      /(?:(?:^|我|而且|另外|還有|此外|不過|但)(?:我)?(?:現在|目前|最近|上個月|這個月|上週|這週|週末|假日|其實|已經|也|還|同時|順便){0,4})(?:是做|在做|目前是|現在是|的工作是|擔任|兼職(?:做|當|擔任)?|副業(?:做|當|接)?|轉職(?:做|成|當|為)?|改做|改當|換工作(?:做|當|成)?)\s*([^，,。！!？?；;]{2,28})/.exec(
+      /(?:(?:^|我|而且|另外|還有|此外|不過|但)(?:我)?(?:現在|目前|最近|上個月|這個月|上週|這週|週末|假日|其實|已經|剛剛|剛|正式|終於|也|還|同時|順便){0,4})(?:是做|在做|目前是|現在是|的工作是|擔任|兼職(?:做|當|擔任)?|副業(?:做|當|接)?|轉職(?:做|成|當|為)?|改做|改當|換工作(?:做|當|成)?)\s*([^，,。！!？?；;]{2,28})/.exec(
         text,
       );
     if (occMatch?.[1]) {
@@ -735,7 +746,7 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
 
     // 5. Preferences, avoidances, temp avoidances, tools, recurring habits & explicit switches
     const prefMatch =
-      /(?:(?:其實|現在|最近|平常|週末|假日|早上|晚上|工作|寫程式|設計)?(?:我)?(?:也|都|最|超|很|非常|特別|完全|根本|已經|現在|最近|暫時|先|主要|固定|偶爾|改|不再|早就不|沒在|不){0,3}(?:喜歡|愛吃|愛喝|愛玩|愛看|愛聽|改喝|改吃|改用|改玩|換成|轉玩|不吃|不喝|不敢吃|不敢喝|討厭|偏好|常用|主要用|都在玩|都玩|都用|迷上|戒掉|退坑(?:不玩)?)|(?:平常(?:假日|週末)?|每個禮拜[一二三四五六日天]|每週[一二三四五六日天])(?:都|固定)?(?:會去|都在|會)?(?:玩|打|彈|練|學|跑|騎|畫|煮)|I\s+(?:now\s+|usually\s+|really\s+|also\s+)?(?:like|love|prefer|use|play|switched\s+to|hate|dislike|don'?t\s+(?:like|eat|drink|play|use)|quit|stopped\s+(?:playing|drinking|eating|using)))\s*([^。！？!；;\n]{0,60})/i.exec(
+      /(?:(?:其實|現在|最近|平常|週末|假日|早上|晚上|工作|寫程式|設計)?(?:我)?(?:也|都|最|超|很|非常|特別|完全|根本|已經|現在|最近|暫時|先|主要|固定|偶爾|改|不再|早就不|沒在|不){0,3}(?:喜歡|愛吃|愛喝|愛玩|愛看|愛聽|愛去|改喝|改吃|改用|改玩|換成|轉玩|不吃|不喝|不敢吃|不敢喝|討厭|偏好|常用|主要用|都在玩|都玩|都用|迷上|戒掉|退坑(?:不玩)?)|(?:平常(?:假日|週末)?|每個禮拜[一二三四五六日天]|每週[一二三四五六日天])(?:都|固定)?(?:會去|都在|會)?(?:玩|打|彈|練|學|跑|騎|畫|煮)|I\s+(?:now\s+|usually\s+|really\s+|also\s+)?(?:like|love|prefer|use|play|switched\s+to|hate|dislike|don'?t\s+(?:like|eat|drink|play|use)|quit|stopped\s+(?:playing|drinking|eating|using)))\s*([^。！？!；;\n]{0,60})/i.exec(
         text,
       );
     if (prefMatch && !allergyMatch && !locMatch && !occMatch) {
