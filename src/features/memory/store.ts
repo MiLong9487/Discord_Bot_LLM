@@ -11,6 +11,11 @@ import {
 } from '../../shared/security/index.js';
 import type { ConversationArchive } from '../sessions/api.js';
 import { computeSourceFingerprint, hashNormalized, MemoryGate, normalizeMemoryText } from './gate.js';
+import {
+  inferExplicitFactSlot,
+  parseFactKey,
+  resolveSupersededMemoriesForCandidate,
+} from './factSlots.js';
 import type { UserProfileStore } from './profiles.js';
 import { resolveMemoryTargetScope } from './scopeTarget.js';
 import type {
@@ -158,20 +163,46 @@ export class MemoryStore {
         return { action: 'deduped', memory: this.getById(existing.id)! };
       }
 
-      // 3. Contradiction / slot-update resolution via factKey
-      const supersededIds: string[] = [];
+      // 3. Contradiction / slot-update resolution via shared factSlots semantics
+      //    (respects single vs multi-value slots, cross-polarity updates, epistemic guards,
+      //     birthday stability, and legacy coarse FactKey compatibility)
       const newId = crypto.randomUUID();
       const now = new Date().toISOString();
+      let supersededIds: string[] = [];
+      let skipProfileUpdate =
+        candidate.epistemicStatus !== 'confirmed' && candidate.epistemicStatus !== 'explicit';
 
       if (candidate.factKey) {
-        const conflicting = this.db.sqlite
-          .prepare(
-            `SELECT id FROM memories
-             WHERE scope_key = ? AND fact_key = ? AND status = 'active'`,
-          )
-          .all(candidate.targetScopeKey, candidate.factKey) as Array<{ id: string }>;
-        for (const row of conflicting) {
-          supersededIds.push(row.id);
+        const activeRows = (
+          candidate.ownerUserId
+            ? this.db.sqlite
+                .prepare(
+                  `SELECT * FROM memories
+                   WHERE scope_key = ? AND owner_user_id = ? AND status = 'active'
+                   ORDER BY updated_at DESC
+                   LIMIT 200`,
+                )
+                .all(candidate.targetScopeKey, candidate.ownerUserId)
+            : this.db.sqlite
+                .prepare(
+                  `SELECT * FROM memories
+                   WHERE scope_key = ? AND owner_user_id IS NULL AND status = 'active'
+                   ORDER BY updated_at DESC
+                   LIMIT 200`,
+                )
+                .all(candidate.targetScopeKey)
+        ) as Array<Record<string, unknown>>;
+
+        const resolution = resolveSupersededMemoriesForCandidate(
+          candidate,
+          activeRows.map(mapMemoryRow),
+        );
+        if (resolution.blockOverwriteReason) {
+          return { action: 'rejected', reason: resolution.blockOverwriteReason } as IngestResult;
+        }
+        supersededIds = resolution.supersededIds;
+        if (resolution.skipProfileUpdate) {
+          skipProfileUpdate = true;
         }
       }
 
@@ -208,7 +239,8 @@ export class MemoryStore {
           now,
         );
 
-      // 5. Mark superseded memories & purge them from FTS5 so stale preferences never return
+      // 5. Mark superseded memories, purge them from FTS5, and cascade-supersede linked profile facts
+      const profilesToRebuild = new Set<string>();
       for (const oldId of supersededIds) {
         this.db.sqlite
           .prepare(
@@ -218,13 +250,30 @@ export class MemoryStore {
           )
           .run(newId, now, oldId);
         this.deleteFts(oldId);
+
+        const linkedProfileFacts = this.db.sqlite
+          .prepare(
+            `SELECT id, profile_id FROM user_profile_facts
+             WHERE source_memory_id = ? AND status = 'active'`,
+          )
+          .all(oldId) as Array<{ id: string; profile_id: string }>;
+        for (const lf of linkedProfileFacts) {
+          this.db.sqlite
+            .prepare(
+              `UPDATE user_profile_facts
+               SET status = 'superseded', updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(now, lf.id);
+          profilesToRebuild.add(lf.profile_id);
+        }
       }
 
       this.linkSources(newId, candidate.sourceMessageIds);
       this.upsertFts(newId, candidate.targetScopeKey, content, candidate.topics, { isNew: true });
 
-      // 6. Sync structured User Profile slot if applicable
-      if (candidate.profileSlot) {
+      // 6. Sync structured User Profile slot ONLY for confirmed/explicit memories
+      if (candidate.profileSlot && !skipProfileUpdate) {
         this.profiles.upsertFact({
           scope: originScope,
           userId: candidate.profileSlot.userId,
@@ -234,6 +283,10 @@ export class MemoryStore {
           sourceMemoryId: newId,
           confidence: candidate.confidence,
         });
+      } else if (profilesToRebuild.size > 0) {
+        for (const pid of profilesToRebuild) {
+          this.profiles.rebuildProfileSummary(pid);
+        }
       }
 
       return {
@@ -263,6 +316,18 @@ export class MemoryStore {
       channelBound: input.channelBound,
     });
 
+    const inferredSlot =
+      !input.factKey && !input.profileSlotKey
+        ? inferExplicitFactSlot(input.actorUserId, input.content)
+        : null;
+    const effectiveFactKey = input.factKey ?? inferredSlot?.factKey;
+    const effectiveProfileSlotKey = input.profileSlotKey ?? inferredSlot?.profileSlotKey;
+    const effectiveProfileValue = input.profileSlotKey
+      ? input.content
+      : (inferredSlot?.profileValue ?? input.content);
+    const effectiveTopics =
+      input.topics ?? (inferredSlot && inferredSlot.topics.length > 0 ? inferredSlot.topics : ['手動記憶']);
+
     const result = this.ingestCandidate(input.scope, {
       tier,
       category: 'explicit',
@@ -273,16 +338,16 @@ export class MemoryStore {
       channelId: input.scope.channelId,
       ownerUserId: input.actorUserId,
       relatedUserIds: [input.actorUserId],
-      topics: input.topics ?? ['手動記憶'],
+      topics: effectiveTopics,
       sourceMessageIds: [],
       epistemicStatus: 'explicit',
-      factKey: input.factKey,
-      profileSlot: input.profileSlotKey
+      factKey: effectiveFactKey,
+      profileSlot: effectiveProfileSlotKey
         ? {
             userId: input.actorUserId,
             displayName: input.actorName,
-            slotKey: input.profileSlotKey,
-            value: input.content,
+            slotKey: effectiveProfileSlotKey,
+            value: effectiveProfileValue,
           }
         : undefined,
       importance: 0.95,
@@ -1072,18 +1137,23 @@ const RELATEDNESS_STOP_TOKENS = new Set<string>([
 
 function inferMemoryFactFamilies(mem: MemoryRecord): Set<string> {
   const families = new Set<string>();
+  const parsed = parseFactKey(mem.factKey);
+  if (parsed) {
+    families.add(parsed.family);
+    return families;
+  }
   const fk = (mem.factKey ?? '').toLowerCase();
   if (fk) {
     if (fk.includes(':allergy')) families.add('allergy');
-    else if (fk.endsWith(':location')) families.add('location');
-    else if (fk.endsWith(':occupation')) families.add('occupation');
-    else if (fk.endsWith(':birthday')) families.add('birthday');
-    else if (fk.endsWith(':nickname')) families.add('nickname');
-    else if (fk.endsWith(':pet')) families.add('pet');
-    else if (fk.includes(':pref:drink')) families.add('pref:drink');
-    else if (fk.includes(':pref:food')) families.add('pref:food');
-    else if (fk.includes(':pref:game')) families.add('pref:game');
-    else if (fk.includes(':pref:editor')) families.add('pref:editor');
+    else if (fk.includes(':location')) families.add('location');
+    else if (fk.includes(':occupation')) families.add('occupation');
+    else if (fk.includes(':birthday')) families.add('birthday');
+    else if (fk.includes(':nickname')) families.add('nickname');
+    else if (fk.includes(':pet')) families.add('pet');
+    else if (fk.includes(':pref:drink') || fk.includes(':avoid:drink')) families.add('pref:drink');
+    else if (fk.includes(':pref:food') || fk.includes(':avoid:food')) families.add('pref:food');
+    else if (fk.includes(':pref:game') || fk.includes(':avoid:game')) families.add('pref:game');
+    else if (fk.includes(':pref:editor') || fk.includes(':avoid:editor')) families.add('pref:editor');
     else if (fk.includes(':pref:music')) families.add('pref:music');
     else if (fk.includes(':pref:media')) families.add('pref:media');
     if (families.size > 0) return families;

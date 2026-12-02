@@ -1,4 +1,14 @@
 import type { ConversationScope } from '../../shared/security/scope.js';
+import {
+  buildFactKey,
+  classifyLocationSubtype,
+  classifyPreferenceStance,
+  inferExplicitFactSlot,
+  inferPreferenceDomain,
+  normalizeSubjectSlug,
+  OCCUPATION_ADDITIVE_RE,
+  OCCUPATION_TRANSITION_RE,
+} from './factSlots.js';
 import { resolveMemoryTargetScope } from './scopeTarget.js';
 import type { EpistemicStatus, MemoryCandidate } from './types.js';
 
@@ -57,15 +67,6 @@ export function extractTopics(text: string): string[] {
   return [...topics];
 }
 
-function inferPreferenceSlot(text: string): string {
-  if (DRINK_KEYWORDS.test(text)) return 'pref:drink';
-  if (FOOD_KEYWORDS.test(text)) return 'pref:food';
-  if (GAME_KEYWORDS.test(text)) return 'pref:game';
-  if (/(?:音樂|歌|樂團|聽)/i.test(text)) return 'pref:music';
-  if (/(?:電影|動畫|番|漫畫|劇)/i.test(text)) return 'pref:media';
-  return 'pref:general';
-}
-
 function resolvePersonalScope(
   scope: ConversationScope,
   category: MemoryCandidate['category'],
@@ -116,8 +117,11 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
   if (explicitMatch && explicitMatch[1]) {
     const body = explicitMatch[1].trim().replace(/[。！!]+$/, '');
     if (body.length >= 2) {
-      const slot = inferPreferenceSlot(body);
-      const isPref = /(?:喜歡|愛喝|愛吃|改喝|改吃|不吃|不喝|討厭|偏好|prefer|like|hate)/i.test(body);
+      const inferred = inferExplicitFactSlot(input.authorId, body);
+      const bodyTopics = extractTopics(body);
+      const mergedTopics = Array.from(
+        new Set([...(inferred?.topics ?? []), ...(bodyTopics.length > 0 ? bodyTopics : topics)]),
+      );
       candidates.push({
         tier: 'semantic',
         category: 'explicit',
@@ -128,16 +132,16 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
         channelId: input.scope.channelId,
         ownerUserId: input.authorId,
         relatedUserIds: relatedUsers,
-        topics: extractTopics(body).length > 0 ? extractTopics(body) : topics,
+        topics: mergedTopics,
         sourceMessageIds: [input.messageId],
         epistemicStatus: 'explicit',
-        factKey: isPref ? `user:${input.authorId}:${slot}` : undefined,
-        profileSlot: isPref
+        factKey: inferred?.factKey,
+        profileSlot: inferred
           ? {
               userId: input.authorId,
               displayName: input.authorName,
-              slotKey: slot,
-              value: body,
+              slotKey: inferred.profileSlotKey,
+              value: inferred.profileValue,
             }
           : undefined,
         importance: 0.92,
@@ -182,11 +186,28 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
     );
   if (prefMatch) {
     const statement = prefMatch[0].trim();
-    const slot = inferPreferenceSlot(statement);
+    const domain = inferPreferenceDomain(statement);
+    const stance = classifyPreferenceStance(statement);
+    const slug = normalizeSubjectSlug(statement);
+    const factKey = buildFactKey({
+      userId: input.authorId,
+      family: 'pref',
+      domain,
+      stance,
+      subject: statement,
+    });
+    const profileSlotKey =
+      stance === 'allergy'
+        ? `allergy:${slug}`
+        : stance === 'avoid'
+          ? `avoid:${domain}:${slug}`
+          : stance === 'temp_avoid'
+            ? `temp_avoid:${domain}:${slug}`
+            : `pref:${domain}:${stance}:${slug}`;
     const isCorrection = CORRECTION_PREFIX_RE.test(raw);
     candidates.push({
       tier: 'semantic',
-      category: 'preference',
+      category: stance === 'allergy' ? 'fact' : 'preference',
       content: `${input.authorName}：${statement}`,
       targetScopeKey: userScope.targetScopeKey,
       targetScopeType: userScope.targetScopeType,
@@ -196,11 +217,11 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
       topics: topics.length > 0 ? topics : ['偏好'],
       sourceMessageIds: [input.messageId],
       epistemicStatus: baseEpistemic,
-      factKey: `user:${input.authorId}:${slot}`,
+      factKey,
       profileSlot: {
         userId: input.authorId,
         displayName: input.authorName,
-        slotKey: slot,
+        slotKey: profileSlotKey,
         value: statement,
       },
       importance: isCorrection ? 0.85 : 0.72,
@@ -209,7 +230,7 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
   }
 
   // 4. Stable personal facts (location, job, pet, birthday)
-  const factPatterns: Array<{ re: RegExp; slot: string; importance: number }> = [
+  const factPatterns: Array<{ re: RegExp; slot: 'location' | 'occupation' | 'pet' | 'birthday'; importance: number }> = [
     { re: /我(?:住在|搬到|目前在)\s*([^\s，,。！!？?]{2,20})/, slot: 'location', importance: 0.72 },
     { re: /我(?:是做|在做|目前是|的工作是)\s*([^，,。！!？?]{2,28})/, slot: 'occupation', importance: 0.74 },
     { re: /我(?:養了|有養)(?:一隻|兩隻|幾隻)?\s*([^，,。！!？?]{2,28})/, slot: 'pet', importance: 0.78 },
@@ -219,6 +240,34 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
   for (const fp of factPatterns) {
     const m = fp.re.exec(raw);
     if (m && m[1]) {
+      const value = m[1].trim();
+      if (/^(?:哪|什麼|誰|幾|怎|啥|多少)/.test(value) || /[？?嗎]$/.test(value)) {
+        continue;
+      }
+      let factKey: string;
+      let profileSlotKey: string;
+      if (fp.slot === 'location') {
+        const sub = classifyLocationSubtype(raw);
+        factKey = buildFactKey({ userId: input.authorId, family: 'location', subtype: sub, subject: value });
+        profileSlotKey = sub === 'current' ? 'location' : sub === 'past' ? `location:past:${normalizeSubjectSlug(value)}` : 'location:temp';
+      } else if (fp.slot === 'occupation') {
+        const isTransition = OCCUPATION_TRANSITION_RE.test(raw);
+        const isAdditive = OCCUPATION_ADDITIVE_RE.test(raw) && !isTransition;
+        factKey = buildFactKey({
+          userId: input.authorId,
+          family: 'occupation',
+          subtype: isAdditive ? 'role' : 'primary',
+          subject: value,
+        });
+        profileSlotKey = isAdditive ? `occupation:role:${normalizeSubjectSlug(value)}` : 'occupation';
+      } else if (fp.slot === 'pet') {
+        factKey = buildFactKey({ userId: input.authorId, family: 'pet', subject: value });
+        profileSlotKey = `pet:${normalizeSubjectSlug(value)}`;
+      } else {
+        factKey = buildFactKey({ userId: input.authorId, family: 'birthday' });
+        profileSlotKey = 'birthday';
+      }
+
       candidates.push({
         tier: 'semantic',
         category: 'fact',
@@ -231,12 +280,12 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
         topics: topics.length > 0 ? topics : [fp.slot],
         sourceMessageIds: [input.messageId],
         epistemicStatus: baseEpistemic,
-        factKey: `user:${input.authorId}:${fp.slot}`,
+        factKey,
         profileSlot: {
           userId: input.authorId,
           displayName: input.authorName,
-          slotKey: fp.slot,
-          value: m[1].trim(),
+          slotKey: profileSlotKey,
+          value,
         },
         importance: fp.importance,
         confidence: isJoke ? 0.2 : isSpeculation ? 0.4 : 0.84,

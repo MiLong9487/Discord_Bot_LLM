@@ -1,0 +1,496 @@
+import { describe, expect, it } from 'vitest';
+import {
+    buildFactKey,
+    extractMemoryCandidates,
+    parseFactKey,
+    resolveQueryTargetUsers,
+} from '../src/features/memory/api.js';
+import { makeChannelScope } from '../src/shared/security/scope.js';
+import { createTestHarness } from './helpers.js';
+
+describe('v0.4 P1-1: Single/Multi-Value Facts, Polarity-Scoped FactKeys & Legacy v6 Compatibility', () => {
+    it('Distinguishes current, temporary, and past locations without letting temp/past overwrite current residence', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-loc', 'c-1');
+
+        const curr1 = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小林：我目前住在台北信義區',
+            targetScopeKey: 'guild:g-p1-loc',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-loc',
+            ownerUserId: 'u-lin',
+            relatedUserIds: ['u-lin'],
+            topics: ['location'],
+            sourceMessageIds: ['m-1'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-lin', family: 'location', subtype: 'current' }),
+            profileSlot: { userId: 'u-lin', displayName: '小林', slotKey: 'location', value: '台北信義區' },
+            importance: 0.78,
+            confidence: 0.88,
+        }).memory!;
+
+        // Temporary business trip & past hometown MUST NOT supersede current residence
+        h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小林：這週出差暫住在東京新宿',
+            targetScopeKey: 'guild:g-p1-loc',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-loc',
+            ownerUserId: 'u-lin',
+            relatedUserIds: ['u-lin'],
+            topics: ['location'],
+            sourceMessageIds: ['m-2'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-lin', family: 'location', subtype: 'temp' }),
+            importance: 0.68,
+            confidence: 0.85,
+        });
+        h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小林：以前住過彰化員林',
+            targetScopeKey: 'guild:g-p1-loc',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-loc',
+            ownerUserId: 'u-lin',
+            relatedUserIds: ['u-lin'],
+            topics: ['location'],
+            sourceMessageIds: ['m-3'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-lin', family: 'location', subtype: 'past', subject: '彰化員林' }),
+            importance: 0.65,
+            confidence: 0.85,
+        });
+        expect(h.runtime.memoryStore.getById(curr1.id)?.status).toBe('active');
+        expect(h.runtime.profiles.getForUser(scope, 'u-lin')?.summary).toContain('台北信義區');
+
+        // Moving to a new current residence cleanly supersedes ONLY curr1 (keeps past hometown!)
+        const curr2 = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小林：搬到高雄左營定居了',
+            targetScopeKey: 'guild:g-p1-loc',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-loc',
+            ownerUserId: 'u-lin',
+            relatedUserIds: ['u-lin'],
+            topics: ['location'],
+            sourceMessageIds: ['m-4'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-lin', family: 'location', subtype: 'current' }),
+            profileSlot: { userId: 'u-lin', displayName: '小林', slotKey: 'location', value: '高雄左營' },
+            importance: 0.85,
+            confidence: 0.92,
+        });
+        expect(curr2.action).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(curr1.id)?.status).toBe('superseded');
+        expect(h.runtime.profiles.getForUser(scope, 'u-lin')?.summary).toContain('高雄左營');
+        expect(h.runtime.profiles.getForUser(scope, 'u-lin')?.summary).not.toContain('台北信義區');
+        const visible = h.runtime.memoryStore.listVisible(scope, { ownerUserId: 'u-lin' });
+        expect(visible.some((m) => m.content.includes('彰化員林'))).toBe(true);
+
+        await h.cleanup();
+    });
+
+    it('Supports multi-role occupation coexistence, explicit transition supersede, stable birthday guard, and nickname alias retention', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-occ', 'c-1');
+
+        // 1. Primary occupation + part-time side role coexist
+        const primary = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小林：我是做前端工程師',
+            targetScopeKey: 'guild:g-p1-occ',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-occ',
+            ownerUserId: 'u-lin',
+            relatedUserIds: ['u-lin'],
+            topics: ['技術與工作'],
+            sourceMessageIds: ['o-1'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-lin', family: 'occupation', subtype: 'primary' }),
+            profileSlot: { userId: 'u-lin', displayName: '小林', slotKey: 'occupation', value: '前端工程師' },
+            importance: 0.78,
+            confidence: 0.88,
+        }).memory!;
+        const sideRole = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小林：我週末還兼職做插畫師',
+            targetScopeKey: 'guild:g-p1-occ',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-occ',
+            ownerUserId: 'u-lin',
+            relatedUserIds: ['u-lin'],
+            topics: ['技術與工作'],
+            sourceMessageIds: ['o-2'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-lin', family: 'occupation', subtype: 'role', subject: '插畫師' }),
+            profileSlot: { userId: 'u-lin', displayName: '小林', slotKey: 'occupation:role:插畫師', value: '插畫師' },
+            importance: 0.74,
+            confidence: 0.86,
+        }).memory!;
+        expect(h.runtime.memoryStore.getById(primary.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(sideRole.id)?.status).toBe('active');
+
+        // Explicit career transition replaces primary role & updates profile while keeping sideRole active!
+        const transition = h.runtime.memoryStore.addExplicitMemory({
+            scope,
+            actorUserId: 'u-lin',
+            actorName: '小林',
+            content: '我現在轉職做後端架構師了，不再做前端',
+        });
+        expect(transition.action).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(primary.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(sideRole.id)?.status).toBe('active');
+        const profSummary = h.runtime.profiles.getForUser(scope, 'u-lin')?.summary ?? '';
+        expect(profSummary).toContain('後端架構師');
+        expect(profSummary).toContain('插畫師');
+        expect(profSummary).not.toContain('前端工程師');
+
+        // 2. Birthday stability guard: low-confidence / non-explicit overwrite rejected, explicit correction accepted
+        const bday = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小林：我的生日是11月18日',
+            targetScopeKey: 'guild:g-p1-occ',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-occ',
+            ownerUserId: 'u-lin',
+            relatedUserIds: ['u-lin'],
+            topics: ['birthday'],
+            sourceMessageIds: ['b-1'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-lin', family: 'birthday' }),
+            profileSlot: { userId: 'u-lin', displayName: '小林', slotKey: 'birthday', value: '11月18日' },
+            importance: 0.86,
+            confidence: 0.88,
+        }).memory!;
+        const weakOverwrite = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小林：生日好像是11月20日',
+            targetScopeKey: 'guild:g-p1-occ',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-occ',
+            ownerUserId: 'u-lin',
+            relatedUserIds: ['u-lin'],
+            topics: ['birthday'],
+            sourceMessageIds: ['b-2'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-lin', family: 'birthday' }),
+            profileSlot: { userId: 'u-lin', displayName: '小林', slotKey: 'birthday', value: '11月20日' },
+            importance: 0.7,
+            confidence: 0.78,
+        });
+        expect(weakOverwrite.action).toBe('rejected');
+        expect(weakOverwrite.reason).toBe('stable_birthday_protected');
+        expect(h.runtime.memoryStore.getById(bday.id)?.status).toBe('active');
+        expect(h.runtime.profiles.getForUser(scope, 'u-lin')?.summary).toContain('11月18日');
+
+        // Explicit birthday correction succeeds
+        const explicitBday = h.runtime.memoryStore.addExplicitMemory({
+            scope,
+            actorUserId: 'u-lin',
+            actorName: '小林',
+            content: '更正一下，我的生日是11月19日',
+        });
+        expect(explicitBday.action).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(bday.id)?.status).toBe('superseded');
+        expect(h.runtime.profiles.getForUser(scope, 'u-lin')?.summary).toContain('11月19日');
+
+        // 3. Preferred nickname update keeps old alias in `user_profiles.aliases` for person recognition
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-lin',
+            displayName: '小林',
+            slotKey: 'nickname',
+            value: '林哥',
+        });
+        h.runtime.profiles.upsertFact({
+            scope,
+            userId: 'u-lin',
+            displayName: '小林',
+            slotKey: 'nickname',
+            value: '老林',
+        });
+        const prof = h.runtime.profiles.getForUser(scope, 'u-lin')!;
+        expect(prof.aliases).toEqual(expect.arrayContaining(['林哥', '老林']));
+        const resolvedOldAlias = resolveQueryTargetUsers({
+            queryText: '林哥現在住哪裡？',
+            scope,
+            askerUserIds: ['u-other'],
+            profilesInScope: h.runtime.profiles.listActiveProfilesInScope(scope),
+        });
+        expect(resolvedOldAlias.targetUserIds).toEqual(['u-lin']);
+
+        await h.cleanup();
+    });
+
+    it('Coexists distinct stances (allergy/avoid/temp_avoid/like/dislike) while superseding same-subject cross-polarity & abandoned-subject updates', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-pref', 'c-1');
+
+        // Multi-value coexistence: ramen (like) + cilantro (avoid) + peanut (allergy) + bubble tea (like) + temp_avoid
+        const ramen = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '小美：我超愛吃豚骨拉麵',
+            targetScopeKey: 'guild:g-p1-pref',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-pref',
+            ownerUserId: 'u-mei',
+            relatedUserIds: ['u-mei'],
+            topics: ['美食'],
+            sourceMessageIds: ['p-1'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-mei', family: 'pref', domain: 'food', stance: 'like', subject: '豚骨拉麵' }),
+            importance: 0.78,
+            confidence: 0.88,
+        }).memory!;
+        const cilantro = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '小美：完全不吃香菜',
+            targetScopeKey: 'guild:g-p1-pref',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-pref',
+            ownerUserId: 'u-mei',
+            relatedUserIds: ['u-mei'],
+            topics: ['美食'],
+            sourceMessageIds: ['p-2'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-mei', family: 'pref', domain: 'food', stance: 'avoid', subject: '香菜' }),
+            importance: 0.82,
+            confidence: 0.9,
+        }).memory!;
+        const peanut = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小美：對花生嚴重過敏',
+            targetScopeKey: 'guild:g-p1-pref',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-pref',
+            ownerUserId: 'u-mei',
+            relatedUserIds: ['u-mei'],
+            topics: ['過敏', '美食'],
+            sourceMessageIds: ['p-3'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-mei', family: 'allergy', subject: '花生' }),
+            importance: 0.92,
+            confidence: 0.95,
+        }).memory!;
+        const boba = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '小美：超愛喝全糖珍奶',
+            targetScopeKey: 'guild:g-p1-pref',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-pref',
+            ownerUserId: 'u-mei',
+            relatedUserIds: ['u-mei'],
+            topics: ['飲料'],
+            sourceMessageIds: ['p-4'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-mei', family: 'pref', domain: 'drink', stance: 'like', subject: '珍奶' }),
+            importance: 0.78,
+            confidence: 0.88,
+        }).memory!;
+        const matcha = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '小美：很愛喝京都宇治抹茶',
+            targetScopeKey: 'guild:g-p1-pref',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-pref',
+            ownerUserId: 'u-mei',
+            relatedUserIds: ['u-mei'],
+            topics: ['飲料'],
+            sourceMessageIds: ['p-5'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-mei', family: 'pref', domain: 'drink', stance: 'like', subject: '宇治抹茶' }),
+            importance: 0.78,
+            confidence: 0.88,
+        }).memory!;
+
+        // Temporary avoidance ("最近減肥暫時不喝珍奶") MUST NOT overwrite permanent like:珍奶!
+        const tempAvoid = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '小美：最近減肥暫時不喝珍奶',
+            targetScopeKey: 'guild:g-p1-pref',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-pref',
+            ownerUserId: 'u-mei',
+            relatedUserIds: ['u-mei'],
+            topics: ['飲料'],
+            sourceMessageIds: ['p-6'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-mei', family: 'pref', domain: 'drink', stance: 'temp_avoid', subject: '珍奶' }),
+            importance: 0.65,
+            confidence: 0.85,
+        }).memory!;
+        expect(h.runtime.memoryStore.getById(ramen.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(cilantro.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(peanut.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(boba.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(matcha.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(tempAvoid.id)?.status).toBe('active');
+
+        // Explicit cross-polarity + abandoned-subject update ("改喝無糖燕麥拿鐵，戒掉珍奶了"):
+        // MUST supersede like:珍奶 while keeping matcha, ramen, cilantro, peanut active!
+        const oatLatte = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '小美：我現在改喝無糖燕麥拿鐵了，戒掉珍奶了',
+            targetScopeKey: 'guild:g-p1-pref',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-pref',
+            ownerUserId: 'u-mei',
+            relatedUserIds: ['u-mei'],
+            topics: ['飲料'],
+            sourceMessageIds: ['p-7'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-mei', family: 'pref', domain: 'drink', stance: 'like', subject: '燕麥拿鐵' }),
+            importance: 0.86,
+            confidence: 0.92,
+        });
+        expect(oatLatte.action).toBe('superseded');
+        expect(oatLatte.supersededIds).toContain(boba.id);
+        expect(h.runtime.memoryStore.getById(boba.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(matcha.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(ramen.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(cilantro.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(peanut.id)?.status).toBe('active');
+
+        // Direct cross-polarity reversal on same subject (like:豚骨拉麵 -> dislike:豚骨拉麵) supersedes like:豚骨拉麵!
+        const dislikeRamen = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '小美：我現在討厭吃豚骨拉麵了',
+            targetScopeKey: 'guild:g-p1-pref',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-pref',
+            ownerUserId: 'u-mei',
+            relatedUserIds: ['u-mei'],
+            topics: ['美食'],
+            sourceMessageIds: ['p-8'],
+            epistemicStatus: 'confirmed',
+            factKey: buildFactKey({ userId: 'u-mei', family: 'pref', domain: 'food', stance: 'dislike', subject: '豚骨拉麵' }),
+            importance: 0.85,
+            confidence: 0.9,
+        });
+        expect(dislikeRamen.supersededIds).toContain(ramen.id);
+        expect(h.runtime.memoryStore.getById(ramen.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(cilantro.id)?.status).toBe('active');
+
+        await h.cleanup();
+    });
+
+    it('Preserves full compatibility with legacy v6 coarse FactKeys without rewriting untouched legacy memories or wiping profiles', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-legacy', 'c-1');
+
+        // Seed legacy v6 coarse memories (identical to pre-P1 production DB)
+        const legacyLoc = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '阿明：我住在台南東區',
+            targetScopeKey: 'guild:g-p1-legacy',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-legacy',
+            ownerUserId: 'u-ming',
+            relatedUserIds: ['u-ming'],
+            topics: ['location'],
+            sourceMessageIds: ['leg-1'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-ming:location',
+            profileSlot: { userId: 'u-ming', displayName: '阿明', slotKey: 'location', value: '台南東區' },
+            importance: 0.78,
+            confidence: 0.85,
+        }).memory!;
+        const legacyFood = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '阿明：超愛吃牛肉湯',
+            targetScopeKey: 'guild:g-p1-legacy',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-legacy',
+            ownerUserId: 'u-ming',
+            relatedUserIds: ['u-ming'],
+            topics: ['美食'],
+            sourceMessageIds: ['leg-2'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-ming:pref:food',
+            profileSlot: { userId: 'u-ming', displayName: '阿明', slotKey: 'pref:food', value: '超愛吃牛肉湯' },
+            importance: 0.76,
+            confidence: 0.85,
+        }).memory!;
+        const legacyDrink = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '阿明：每天必喝全糖珍奶',
+            targetScopeKey: 'guild:g-p1-legacy',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-legacy',
+            ownerUserId: 'u-ming',
+            relatedUserIds: ['u-ming'],
+            topics: ['飲料'],
+            sourceMessageIds: ['leg-3'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-ming:pref:drink',
+            profileSlot: { userId: 'u-ming', displayName: '阿明', slotKey: 'pref:drink', value: '每天必喝全糖珍奶' },
+            importance: 0.76,
+            confidence: 0.85,
+        }).memory!;
+
+        expect(parseFactKey(legacyLoc.factKey)?.isLegacyCoarse).toBe(true);
+        expect(parseFactKey(legacyFood.factKey)?.isLegacyCoarse).toBe(true);
+
+        // 1. Adding a DIFFERENT food preference ("我超喜歡吃壽司") MUST NOT overwrite legacyFood ("牛肉湯")!
+        const newSushi = extractMemoryCandidates({
+            scope,
+            messageId: 'leg-4',
+            authorId: 'u-ming',
+            authorName: '阿明',
+            content: '我超喜歡吃壽司',
+        });
+        expect(newSushi.length).toBeGreaterThanOrEqual(1);
+        for (const c of newSushi) h.runtime.memoryStore.ingestCandidate(scope, c);
+        expect(h.runtime.memoryStore.getById(legacyFood.id)?.status).toBe('active');
+        expect(h.runtime.profiles.getForUser(scope, 'u-ming')?.summary).toContain('牛肉湯');
+
+        // 2. Explicit move ("我搬到台北大安了") cleanly supersedes legacy user:u-ming:location!
+        const movedCands = extractMemoryCandidates({
+            scope,
+            messageId: 'leg-5',
+            authorId: 'u-ming',
+            authorName: '阿明',
+            content: '我搬到台北大安了',
+        });
+        for (const c of movedCands) h.runtime.memoryStore.ingestCandidate(scope, c);
+        expect(h.runtime.memoryStore.getById(legacyLoc.id)?.status).toBe('superseded');
+        expect(h.runtime.profiles.getForUser(scope, 'u-ming')?.summary).toContain('台北大安');
+        expect(h.runtime.profiles.getForUser(scope, 'u-ming')?.summary).not.toContain('台南東區');
+        // Untouched legacyFood still intact in Profile!
+        expect(h.runtime.profiles.getForUser(scope, 'u-ming')?.summary).toContain('牛肉湯');
+
+        // 3. Explicit drink switch ("我現在改喝無糖綠茶，戒掉珍奶了") cleanly supersedes legacyDrink!
+        const drinkCands = extractMemoryCandidates({
+            scope,
+            messageId: 'leg-6',
+            authorId: 'u-ming',
+            authorName: '阿明',
+            content: '我現在改喝無糖綠茶，戒掉珍奶了',
+        });
+        for (const c of drinkCands) h.runtime.memoryStore.ingestCandidate(scope, c);
+        expect(h.runtime.memoryStore.getById(legacyDrink.id)?.status).toBe('superseded');
+        expect(h.runtime.profiles.getForUser(scope, 'u-ming')?.summary).not.toContain('全糖珍奶');
+
+        await h.cleanup();
+    });
+});

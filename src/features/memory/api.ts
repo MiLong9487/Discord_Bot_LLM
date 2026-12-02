@@ -1,5 +1,21 @@
 export { extractMemoryCandidates, extractTopics, type ExtractionInput } from './extractor.js';
 export {
+    buildFactKey,
+    classifyLocationSubtype,
+    classifyPreferenceStance,
+    extractAbandonedSubjects,
+    inferExplicitFactSlot,
+    inferPreferenceDomain,
+    normalizeSubjectSlug,
+    parseFactKey,
+    resolveSupersededMemoriesForCandidate,
+    type InferredFactSlot,
+    type LocationSubtype,
+    type ParsedFactKey,
+    type PreferenceDomain,
+    type PreferenceStance,
+} from './factSlots.js';
+export {
     computeSourceFingerprint,
     hashNormalized,
     MemoryGate,

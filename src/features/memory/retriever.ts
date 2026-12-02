@@ -126,50 +126,61 @@ const ATTRIBUTE_INTENT_RULES: ReadonlyArray<{
   {
     queryRe: /(?:住哪|住在|哪個城市|搬到|搬去|居住|所在地|\bwhere\b.*\blive\b|\bcity\b)/i,
     matchesMemory: (m) =>
-      Boolean(m.factKey?.endsWith(':location')) ||
+      Boolean(m.factKey?.includes(':location')) ||
       m.topics.includes('location') ||
       /(?:住在|搬到|搬去|居住)/.test(m.content),
   },
   {
     queryRe: /(?:職業|工作|做什麼|上班|轉職|\bjob\b|\bwork\b|\boccupation\b)/i,
     matchesMemory: (m) =>
-      Boolean(m.factKey?.endsWith(':occupation')) ||
+      Boolean(m.factKey?.includes(':occupation')) ||
       m.topics.includes('occupation') ||
       /(?:工程師|架構師|設計|經理|工作|轉職|職業|PM\b)/i.test(m.content),
   },
   {
     queryRe: /(?:寵物|養了|養什麼|養的|\bpet\b|\bcat\b|\bdog\b|貓|狗|犬)/i,
     matchesMemory: (m) =>
-      Boolean(m.factKey?.endsWith(':pet')) ||
+      Boolean(m.factKey?.includes(':pet')) ||
       m.topics.includes('寵物') ||
       /(?:養了|有養|寵物|貓|狗)/.test(m.content),
   },
   {
     queryRe: /(?:生日|幾月幾號|\bbirthday\b)/i,
     matchesMemory: (m) =>
-      Boolean(m.factKey?.endsWith(':birthday')) || m.topics.includes('birthday') || m.content.includes('生日'),
+      Boolean(m.factKey?.includes(':birthday')) || m.topics.includes('birthday') || m.content.includes('生日'),
   },
   {
     queryRe: /(?:愛喝|喝什麼|飲料|咖啡|茶|\bdrink\b|\bcoffee\b|\btea\b)/i,
     matchesMemory: (m) =>
-      Boolean(m.factKey?.includes(':pref:drink')) || m.topics.includes('飲料'),
+      Boolean(
+        m.factKey?.includes(':pref:drink') ||
+          m.factKey?.includes(':avoid:drink') ||
+          m.factKey?.includes(':temp_avoid:drink'),
+      ) || m.topics.includes('飲料'),
   },
   {
     queryRe: /(?:愛吃|吃什麼|不吃|討厭吃|配料|料理|食物|麵食|過敏|\bfood\b|\beat\b|\ballerg)/i,
     matchesMemory: (m) =>
-      Boolean(m.factKey?.includes(':pref:food') || m.factKey?.includes(':allergy')) ||
+      Boolean(
+        m.factKey?.includes(':pref:food') ||
+          m.factKey?.includes(':avoid:food') ||
+          m.factKey?.includes(':temp_avoid:food') ||
+          m.factKey?.includes(':allergy'),
+      ) ||
       m.topics.includes('美食') ||
       m.topics.includes('過敏'),
   },
   {
     queryRe: /(?:玩什麼|遊戲|排位|\bgame\b|\bplay\b)/i,
     matchesMemory: (m) =>
-      Boolean(m.factKey?.includes(':pref:game')) || m.topics.includes('遊戲'),
+      Boolean(m.factKey?.includes(':pref:game') || m.factKey?.includes(':avoid:game')) ||
+      m.topics.includes('遊戲'),
   },
   {
     queryRe: /(?:編輯器|寫程式|開發工具|專案|\beditor\b|\bide\b|\bcode\b)/i,
     matchesMemory: (m) =>
-      m.topics.includes('技術與工作') || Boolean(m.factKey?.includes(':pref:editor')),
+      m.topics.includes('技術與工作') ||
+      Boolean(m.factKey?.includes(':pref:editor') || m.factKey?.includes(':avoid:editor')),
   },
   {
     queryRe: /(?:行程|計畫|安排|進度|要去|活動|約好|\bplan\b|\bschedule\b|\btrip\b)/i,

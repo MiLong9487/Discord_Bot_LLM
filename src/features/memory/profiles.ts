@@ -235,17 +235,35 @@ function humanizeSlot(slot: string): string {
   const map: Record<string, string> = {
     nickname: '稱呼',
     location: '所在地',
+    'location:current': '所在地',
+    'location:temp': '暫時所在地',
     occupation: '職業',
+    'occupation:primary': '職業',
     pet: '寵物',
     birthday: '生日',
     'pref:drink': '飲品偏好',
     'pref:food': '飲食偏好',
     'pref:game': '遊戲偏好',
+    'pref:editor': '開發工具',
     'pref:music': '音樂偏好',
     'pref:media': '影音偏好',
     'pref:general': '偏好',
   };
-  return map[slot] ?? slot;
+  if (map[slot]) return map[slot]!;
+  if (slot.startsWith('location:past:')) return '曾居住地';
+  if (slot.startsWith('occupation:role:')) return '兼職/身分';
+  if (slot.startsWith('pet:')) return '寵物';
+  if (slot.startsWith('allergy:')) return '過敏';
+  if (slot.startsWith('temp_avoid:')) return '暫時忌口';
+  if (slot.startsWith('avoid:')) return '不吃/避免';
+  if (slot.startsWith('pref:drink:')) return '飲品偏好';
+  if (slot.startsWith('pref:food:')) return '飲食偏好';
+  if (slot.startsWith('pref:game:')) return '遊戲偏好';
+  if (slot.startsWith('pref:editor:')) return '開發工具';
+  if (slot.startsWith('pref:music:')) return '音樂偏好';
+  if (slot.startsWith('pref:media:')) return '影音偏好';
+  if (slot.startsWith('pref:general:')) return '偏好';
+  return slot;
 }
 
 function mapProfile(row: Record<string, unknown>): UserProfileRecord {
