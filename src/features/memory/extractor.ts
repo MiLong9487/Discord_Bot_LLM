@@ -35,11 +35,39 @@ interface SemanticClause {
 const NOISE_ONLY_RE =
   /^(?:哈+|呵+|笑死|草+|www+|ok|okay|好|嗯+|喔+|哦+|對|是|推|\+1|666|早安|晚安|午安|掰+|拜+|謝謝|感謝|讚|笑|哭|？+|\?+|！+|!+|…+|\.+|\s|<a?:\w+:\d+>)+$/i;
 
-const JOKE_OR_SARCASM_RE =
+const EXPLICIT_JOKE_RE =
   /(?:開玩笑的|騙你的|反串|胡說的|亂講的|只是梗|講幹話|\/s\b|\bjk\b|just kidding)/i;
 
+/** Auxiliary laughter/playful markers — NEVER sufficient alone to classify a real fact as a joke! */
+const AUX_LAUGHTER_RE =
+  /(?:哈哈{2,}|呵呵{2,}|笑死|草{1,}|www{2,}|XD{1,}|\blmao\b|\brofl\b|\blol\b)/i;
+
+/** Fantasy/impossible or satirical hyperbole signals used alongside/with playful tone to detect colloquial jokes. */
+const FANTASY_IMPOSSIBLE_RE =
+  /(?:噴火龍|恐龍|獨角獸|哥吉拉|外星人|超人|機器貓|外太空|火星|銀河系|太空船|騎[^\s，,。]{1,6}去買|\b(?:dragon|unicorn|godzilla|alien|spaceship|mars)\b)/i;
+
+const EXAGGERATED_HYPERBOLE_RE =
+  /(?:躺平數鈔票|數鈔票|世界首富|億萬富翁|總統府|白宮|皇宮|塔頂樓|買下整個|\b(?:billionaire|trillionaire|own\s+the\s+moon)\b)/i;
+
+const HEARSAY_RE =
+  /(?:聽說|據說|聽別人說|聽人說|小道消息|好像聽說|\brumor\s+has\s+it\b|\bheard\s+that\b)/i;
+
 const SPECULATION_RE =
-  /(?:我猜|應該吧|可能吧|聽說|不確定是不是|好像是|大概吧|maybe\b|probably\b|i guess)/i;
+  /(?:我猜|應該吧|可能吧|不確定是不是|好像是|大概吧|\bmaybe\b|\bprobably\b|\bi\s+guess\b)/i;
+
+const LEADING_INTERJECTION_RE =
+  /^(?:(?:笑死|草+|哈+|呵+|靠北|靠腰|天啊|哇塞|欸|誒|對了|順便講一下|順便說一下|提醒一下)\s*[，,！!]*\s*)+/i;
+
+function isColloquialJokeOrHyperbole(text: string): boolean {
+  if (EXPLICIT_JOKE_RE.test(text)) return true;
+  // Impossible fantasy claims (e.g. pet dragon / living on Mars) are jokes even without explicit /s
+  if (FANTASY_IMPOSSIBLE_RE.test(text)) return true;
+  // Satirical bragging hyperbole + auxiliary laughter (laughter alone is NEVER sufficient!)
+  if (EXAGGERATED_HYPERBOLE_RE.test(text) && (AUX_LAUGHTER_RE.test(text) || /每天躺平/.test(text))) {
+    return true;
+  }
+  return false;
+}
 
 const EXPLICIT_REMEMBER_RE =
   /(?:請幫我記住|幫我記住|幫我記一下|記一下|別忘了|記得喔|記得哦|請記住|remember that|please remember)\s*[:：，,]?\s*(.+)/i;
@@ -352,13 +380,16 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
     return [];
   }
 
-  const isJoke = JOKE_OR_SARCASM_RE.test(raw);
-  const isSpeculation = SPECULATION_RE.test(raw);
+  const isJoke = isColloquialJokeOrHyperbole(raw);
+  const isHearsay = !isJoke && HEARSAY_RE.test(raw);
+  const isSpeculation = !isJoke && !isHearsay && SPECULATION_RE.test(raw);
   const baseEpistemic: EpistemicStatus = isJoke
     ? 'joke'
-    : isSpeculation
-      ? 'speculation'
-      : 'confirmed';
+    : isHearsay
+      ? 'hearsay'
+      : isSpeculation
+        ? 'speculation'
+        : 'confirmed';
 
   const fullTopics = extractTopics(raw);
   const relatedUsers = Array.from(
@@ -377,6 +408,29 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
     }
     candidates.push(c);
   };
+
+  // 0. Third-person hearsay ("聽說 X 要...") — preserve reporter + subject + epistemicStatus='hearsay',
+  //    NEVER attribute to reporter as a confirmed personal fact, NEVER write to confirmed Profile!
+  if (isHearsay && !QUESTION_CLAUSE_RE.test(raw) && !CONDITIONAL_CLAUSE_RE.test(raw) && raw.length >= 10) {
+    const cleanedHearsay = raw.replace(LEADING_INTERJECTION_RE, '').trim();
+    pushCandidate({
+      tier: 'episodic',
+      category: 'event',
+      content: `${input.authorName}轉述傳聞：${cleanedHearsay.slice(0, 200)}`,
+      targetScopeKey: input.scope.scopeKey,
+      targetScopeType: input.scope.scopeType,
+      guildId: input.scope.guildId,
+      channelId: input.scope.channelId,
+      ownerUserId: input.authorId,
+      relatedUserIds: relatedUsers,
+      topics: fullTopics.length > 0 ? fullTopics : ['傳聞'],
+      sourceMessageIds: [input.messageId],
+      epistemicStatus: 'hearsay',
+      importance: 0.55,
+      confidence: 0.52,
+    });
+    return candidates;
+  }
 
   // 1. Explicit user instruction to remember something (atomic across whole message)
   const explicitMatch = EXPLICIT_REMEMBER_RE.exec(raw);
@@ -424,7 +478,15 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
     if (clause.activeSubject !== 'self') continue;
     if (clause.inConditional || clause.isQuotedOrReported || clause.isQuestion) continue;
 
-    const text = clause.text;
+    const text = clause.text.replace(LEADING_INTERJECTION_RE, '').trim();
+    if (text.length < 3) continue;
+    const clauseIsJoke = isJoke || isColloquialJokeOrHyperbole(text);
+    const clauseIsSpec = !clauseIsJoke && (isSpeculation || SPECULATION_RE.test(text));
+    const clauseEpistemic: EpistemicStatus = clauseIsJoke
+      ? 'joke'
+      : clauseIsSpec
+        ? 'speculation'
+        : baseEpistemic;
     const clauseTopics = extractTopics(text);
     const effectiveTopics = clauseTopics.length > 0 ? clauseTopics : fullTopics;
     let clauseEmittedSemantic = false;
@@ -445,16 +507,19 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
           relatedUserIds: [input.authorId],
           topics: ['稱呼'],
           sourceMessageIds: [input.messageId],
-          epistemicStatus: baseEpistemic,
+          epistemicStatus: clauseEpistemic,
           factKey: buildFactKey({ userId: input.authorId, family: 'nickname' }),
-          profileSlot: {
-            userId: input.authorId,
-            displayName: input.authorName,
-            slotKey: 'nickname',
-            value: nick,
-          },
+          profileSlot:
+            clauseEpistemic === 'confirmed'
+              ? {
+                  userId: input.authorId,
+                  displayName: input.authorName,
+                  slotKey: 'nickname',
+                  value: nick,
+                }
+              : undefined,
           importance: 0.85,
-          confidence: isJoke ? 0.25 : 0.9,
+          confidence: clauseIsJoke ? 0.25 : clauseIsSpec ? 0.4 : 0.9,
         });
         clauseEmittedSemantic = true;
       }
@@ -479,16 +544,19 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
           relatedUserIds: [input.authorId],
           topics: Array.from(new Set(['過敏', '美食', ...effectiveTopics])),
           sourceMessageIds: [input.messageId],
-          epistemicStatus: baseEpistemic,
+          epistemicStatus: clauseEpistemic,
           factKey: buildFactKey({ userId: input.authorId, family: 'allergy', subject: allergen }),
-          profileSlot: {
-            userId: input.authorId,
-            displayName: input.authorName,
-            slotKey: `allergy:${slug}`,
-            value: `對${allergen}過敏`,
-          },
+          profileSlot:
+            clauseEpistemic === 'confirmed'
+              ? {
+                  userId: input.authorId,
+                  displayName: input.authorName,
+                  slotKey: `allergy:${slug}`,
+                  value: `對${allergen}過敏`,
+                }
+              : undefined,
           importance: 0.9,
-          confidence: isJoke ? 0.2 : isSpeculation ? 0.45 : 0.9,
+          confidence: clauseIsJoke ? 0.2 : clauseIsSpec ? 0.45 : 0.9,
         });
         clauseEmittedSemantic = true;
       }
@@ -521,16 +589,19 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
           relatedUserIds: [input.authorId],
           topics: Array.from(new Set(['location', ...effectiveTopics])),
           sourceMessageIds: [input.messageId],
-          epistemicStatus: baseEpistemic,
+          epistemicStatus: clauseEpistemic,
           factKey,
-          profileSlot: {
-            userId: input.authorId,
-            displayName: input.authorName,
-            slotKey: profileSlotKey,
-            value,
-          },
+          profileSlot:
+            clauseEpistemic === 'confirmed'
+              ? {
+                  userId: input.authorId,
+                  displayName: input.authorName,
+                  slotKey: profileSlotKey,
+                  value,
+                }
+              : undefined,
           importance: sub === 'current' ? 0.82 : 0.68,
-          confidence: isJoke ? 0.2 : isSpeculation ? 0.4 : 0.86,
+          confidence: clauseIsJoke ? 0.2 : clauseIsSpec ? 0.4 : 0.86,
         });
         clauseEmittedSemantic = true;
       }
@@ -563,16 +634,19 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
           relatedUserIds: [input.authorId],
           topics: Array.from(new Set(['技術與工作', 'occupation', ...effectiveTopics])),
           sourceMessageIds: [input.messageId],
-          epistemicStatus: baseEpistemic,
+          epistemicStatus: clauseEpistemic,
           factKey,
-          profileSlot: {
-            userId: input.authorId,
-            displayName: input.authorName,
-            slotKey: profileSlotKey,
-            value,
-          },
+          profileSlot:
+            clauseEpistemic === 'confirmed'
+              ? {
+                  userId: input.authorId,
+                  displayName: input.authorName,
+                  slotKey: profileSlotKey,
+                  value,
+                }
+              : undefined,
           importance: isTransition ? 0.85 : 0.76,
-          confidence: isJoke ? 0.2 : isSpeculation ? 0.4 : isTransition ? 0.9 : 0.84,
+          confidence: clauseIsJoke ? 0.2 : clauseIsSpec ? 0.4 : isTransition ? 0.9 : 0.84,
         });
         clauseEmittedSemantic = true;
       }
@@ -597,16 +671,19 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
           relatedUserIds: [input.authorId],
           topics: Array.from(new Set(['寵物', ...effectiveTopics])),
           sourceMessageIds: [input.messageId],
-          epistemicStatus: baseEpistemic,
+          epistemicStatus: clauseEpistemic,
           factKey: buildFactKey({ userId: input.authorId, family: 'pet', subject: value }),
-          profileSlot: {
-            userId: input.authorId,
-            displayName: input.authorName,
-            slotKey: `pet:${slug}`,
-            value,
-          },
+          profileSlot:
+            clauseEpistemic === 'confirmed'
+              ? {
+                  userId: input.authorId,
+                  displayName: input.authorName,
+                  slotKey: `pet:${slug}`,
+                  value,
+                }
+              : undefined,
           importance: 0.78,
-          confidence: isJoke ? 0.2 : isSpeculation ? 0.4 : 0.85,
+          confidence: clauseIsJoke ? 0.2 : clauseIsSpec ? 0.4 : 0.85,
         });
         clauseEmittedSemantic = true;
       }
@@ -627,16 +704,19 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
           relatedUserIds: [input.authorId],
           topics: ['birthday'],
           sourceMessageIds: [input.messageId],
-          epistemicStatus: baseEpistemic,
+          epistemicStatus: clauseEpistemic,
           factKey: buildFactKey({ userId: input.authorId, family: 'birthday' }),
-          profileSlot: {
-            userId: input.authorId,
-            displayName: input.authorName,
-            slotKey: 'birthday',
-            value,
-          },
+          profileSlot:
+            clauseEpistemic === 'confirmed'
+              ? {
+                  userId: input.authorId,
+                  displayName: input.authorName,
+                  slotKey: 'birthday',
+                  value,
+                }
+              : undefined,
           importance: 0.86,
-          confidence: isJoke ? 0.2 : isSpeculation ? 0.4 : 0.88,
+          confidence: clauseIsJoke ? 0.2 : clauseIsSpec ? 0.4 : 0.88,
         });
         clauseEmittedSemantic = true;
       }
@@ -681,16 +761,19 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
           relatedUserIds: [input.authorId],
           topics: effectiveTopics.length > 0 ? effectiveTopics : ['偏好'],
           sourceMessageIds: [input.messageId],
-          epistemicStatus: baseEpistemic,
+          epistemicStatus: clauseEpistemic,
           factKey,
-          profileSlot: {
-            userId: input.authorId,
-            displayName: input.authorName,
-            slotKey: profileSlotKey,
-            value: statement.slice(0, 90),
-          },
+          profileSlot:
+            clauseEpistemic === 'confirmed'
+              ? {
+                  userId: input.authorId,
+                  displayName: input.authorName,
+                  slotKey: profileSlotKey,
+                  value: statement.slice(0, 90),
+                }
+              : undefined,
           importance: isCorrection ? 0.85 : 0.74,
-          confidence: isJoke ? 0.2 : isSpeculation ? 0.45 : isCorrection ? 0.92 : 0.84,
+          confidence: clauseIsJoke ? 0.2 : clauseIsSpec ? 0.45 : isCorrection ? 0.92 : 0.84,
         });
         clauseEmittedSemantic = true;
       }
@@ -714,9 +797,9 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
         relatedUserIds: relatedUsers,
         topics: effectiveTopics.length > 0 ? effectiveTopics : ['事件'],
         sourceMessageIds: [input.messageId],
-        epistemicStatus: baseEpistemic,
+        epistemicStatus: clauseEpistemic,
         importance: 0.68,
-        confidence: isJoke ? 0.25 : isSpeculation ? 0.45 : 0.8,
+        confidence: clauseIsJoke ? 0.25 : clauseIsSpec ? 0.45 : 0.8,
       });
     }
   }

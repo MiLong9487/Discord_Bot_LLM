@@ -597,3 +597,113 @@ describe('v0.4 P1-2: Multi-Clause Segmentation, Subject/Conditional/Quote Guards
         await h.cleanup();
     });
 });
+
+describe('v0.4 P1-3: Jokes, Colloquial Hyperbole, Laughter-Accompanied Facts, Hearsay & Speculation Hygiene', () => {
+    it('Preserves genuine facts accompanied by laughter/interjections while blocking colloquial hyperbole & fantasy jokes from SQLite and Profile', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-3', 'c-1');
+
+        // 1. Real facts with laughter/profanity MUST be accepted as confirmed (NO laughter blacklist!)
+        const realWithLaughter = extractMemoryCandidates({
+            scope,
+            messageId: 'ep-1',
+            authorId: 'u-1',
+            authorName: '阿明',
+            content: '笑死，我今天真的搬到高雄了',
+        });
+        expect(realWithLaughter).toHaveLength(1);
+        expect(realWithLaughter[0]!.epistemicStatus).toBe('confirmed');
+        const storedReal = h.runtime.memoryStore.ingestCandidate(scope, realWithLaughter[0]!);
+        expect(storedReal.action).toBe('inserted');
+        expect(h.runtime.profiles.getForUser(scope, 'u-1')?.summary).toContain('高雄');
+
+        // 2. Colloquial hyperbole & fantasy jokes MUST be rejected and NEVER overwrite confirmed facts or pollute Profile!
+        const jokeMessages = [
+            '草 我住在杜拜塔頂樓每天躺平數鈔票哈哈哈哈',
+            '笑死 我養了一隻噴火龍當寵物明天要騎去買宵夜',
+            '我其實住在火星上啦 /s',
+        ];
+        for (let i = 0; i < jokeMessages.length; i++) {
+            const cands = extractMemoryCandidates({
+                scope,
+                messageId: `ep-j-${i}`,
+                authorId: 'u-1',
+                authorName: '阿明',
+                content: jokeMessages[i]!,
+            });
+            for (const c of cands) {
+                const res = h.runtime.memoryStore.ingestCandidate(scope, c);
+                expect(res.action).toBe('rejected');
+            }
+        }
+        const profSummary = h.runtime.profiles.getForUser(scope, 'u-1')?.summary ?? '';
+        expect(profSummary).toContain('高雄');
+        expect(profSummary).not.toContain('杜拜');
+        expect(profSummary).not.toContain('噴火龍');
+        expect(profSummary).not.toContain('火星');
+
+        // 3. Speculation MUST NOT overwrite confirmed location or pollute Profile
+        const specCands = extractMemoryCandidates({
+            scope,
+            messageId: 'ep-spec',
+            authorId: 'u-1',
+            authorName: '阿明',
+            content: '我猜我下個月可能吧會搬到台南',
+        });
+        for (const c of specCands) {
+            const res = h.runtime.memoryStore.ingestCandidate(scope, c);
+            expect(res.action).toBe('rejected');
+        }
+        expect(h.runtime.profiles.getForUser(scope, 'u-1')?.summary).toContain('高雄');
+
+        await h.cleanup();
+    });
+
+    it('Extracts third-person hearsay with reporter attribution and epistemicStatus=hearsay without writing to Profile or promoting to semantic', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-3h', 'c-1');
+        h.runtime.profiles.touchUser(scope, 'u-mei', '小美');
+        h.runtime.profiles.touchUser(scope, 'u-kai', '阿凱');
+
+        const hearsayCands = extractMemoryCandidates({
+            scope,
+            messageId: 'hs-1',
+            authorId: 'u-kai',
+            authorName: '阿凱',
+            content: '對了聽說小美下個月打算偷偷買一張 RTX 5090 顯卡',
+        });
+        expect(hearsayCands).toHaveLength(1);
+        expect(hearsayCands[0]!.epistemicStatus).toBe('hearsay');
+        expect(hearsayCands[0]!.tier).toBe('episodic');
+        expect(hearsayCands[0]!.profileSlot).toBeUndefined();
+        expect(hearsayCands[0]!.content).toContain('阿凱轉述傳聞');
+        expect(hearsayCands[0]!.content).toContain('小美');
+
+        const res = h.runtime.memoryStore.ingestCandidate(scope, hearsayCands[0]!);
+        expect(res.action).toBe('inserted');
+
+        // Profile for both 阿凱 and 小美 MUST remain unpolluted by hearsay
+        expect(h.runtime.profiles.getForUser(scope, 'u-kai')?.summary ?? '').not.toContain('5090');
+        expect(h.runtime.profiles.getForUser(scope, 'u-mei')?.summary ?? '').not.toContain('5090');
+
+        // Semantic hearsay MUST be blocked by MemoryGate
+        const badSemanticHearsay = h.runtime.memoryStore.ingestCandidate(scope, {
+            ...hearsayCands[0]!,
+            tier: 'semantic',
+            targetScopeKey: 'guild:g-p1-3h',
+            targetScopeType: 'guild',
+        });
+        expect(badSemanticHearsay.action).toBe('rejected');
+
+        // Retriever can still surface hearsay with reporter attribution when asked about 小美's GPU rumor
+        const recalled = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '小美真的要買 RTX 5090 顯卡嗎？誰說的？',
+            askerUserIds: ['u-lin'],
+            useDeltaLedger: false,
+        });
+        expect(recalled.some((r) => r.memory.epistemicStatus === 'hearsay' && r.memory.content.includes('阿凱'))).toBe(true);
+
+        await h.cleanup();
+    });
+});

@@ -68,13 +68,17 @@ export class MemoryGate {
       return { accepted: false, reason: 'user_memory_disabled' };
     }
 
-    // 4. Epistemic quality filter: jokes & low-confidence speculation never enter confirmed semantic facts
+    // 4. Epistemic quality filter: jokes, unverified semantic hearsay, and low-confidence speculation
+    //    never enter confirmed semantic facts
     if (
       candidate.epistemicStatus === 'joke' &&
       candidate.category !== 'inside_joke' &&
       candidate.category !== 'explicit'
     ) {
       return { accepted: false, reason: 'epistemic_joke_rejected' };
+    }
+    if (candidate.epistemicStatus === 'hearsay' && candidate.tier === 'semantic') {
+      return { accepted: false, reason: 'epistemic_hearsay_cannot_be_semantic' };
     }
     if (
       candidate.epistemicStatus === 'speculation' &&
