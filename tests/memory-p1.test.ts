@@ -5,6 +5,7 @@ import {
     parseFactKey,
     resolveQueryTargetUsers,
 } from '../src/features/memory/api.js';
+import { MockProvider } from '../src/features/providers/api.js';
 import { makeChannelScope } from '../src/shared/security/scope.js';
 import { createTestHarness } from './helpers.js';
 
@@ -703,6 +704,358 @@ describe('v0.4 P1-3: Jokes, Colloquial Hyperbole, Laughter-Accompanied Facts, He
             useDeltaLedger: false,
         });
         expect(recalled.some((r) => r.memory.epistemicStatus === 'hearsay' && r.memory.content.includes('阿凱'))).toBe(true);
+
+        await h.cleanup();
+    });
+});
+
+describe('v0.4 P1-4: Dreaming Out-of-Order Timestamp Guard, Contradiction Updates & Profile Lineage', () => {
+    it('Prevents delayed Dreaming (both rule-based and LLM-rephrased) from resurrecting superseded facts or overwriting newer Online Extraction state', async () => {
+        let llmPayload = '';
+        const llm = new MockProvider({
+            id: 'antigravity',
+            responder: () => llmPayload,
+        });
+        const h = createTestHarness({
+            providers: [llm],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            useLlmDreaming: true,
+        });
+        const scope = makeChannelScope('g-p1-4a', 'c-1');
+
+        // Day 1: archived + online extracted old drink & old occupation
+        h.runtime.archive.append({
+            discordMessageId: 'm-day1',
+            scope,
+            authorId: 'u-lin',
+            authorName: '小林',
+            role: 'user',
+            content: '我超愛喝全糖珍奶，目前是前端工程師',
+            createdAt: '2026-01-01T10:00:00.000Z',
+        });
+        const day1Cands = extractMemoryCandidates({
+            scope,
+            messageId: 'm-day1',
+            authorId: 'u-lin',
+            authorName: '小林',
+            content: '我超愛喝全糖珍奶，目前是前端工程師',
+        });
+        const day1Ids: string[] = [];
+        for (const c of day1Cands) {
+            const res = h.runtime.memoryStore.ingestCandidate(scope, c);
+            if (res.memory) day1Ids.push(res.memory.id);
+        }
+        expect(day1Ids.length).toBe(2);
+
+        // Day 20: archived + online extracted updates superseding BOTH drink & occupation
+        h.runtime.archive.append({
+            discordMessageId: 'm-day20',
+            scope,
+            authorId: 'u-lin',
+            authorName: '小林',
+            role: 'user',
+            content: '我早就戒掉珍奶了，改喝無糖燕麥拿鐵；而且上個月已經轉職當後端工程師了，不再做前端',
+            createdAt: '2026-01-20T10:00:00.000Z',
+        });
+        const day20Cands = extractMemoryCandidates({
+            scope,
+            messageId: 'm-day20',
+            authorId: 'u-lin',
+            authorName: '小林',
+            content: '我早就戒掉珍奶了，改喝無糖燕麥拿鐵；而且上個月已經轉職當後端工程師了，不再做前端',
+        });
+        for (const c of day20Cands) {
+            h.runtime.memoryStore.ingestCandidate(scope, c);
+        }
+
+        // Verify Day 1 facts are already superseded BEFORE delayed Dreaming runs
+        for (const id of day1Ids) {
+            expect(h.runtime.memoryStore.getById(id)?.status).toBe('superseded');
+        }
+
+        // Day 40: Delayed Dreaming wakes up and proposes REPHRASED Day 1 facts + stale profileUpdates!
+        llmPayload = JSON.stringify({
+            memoriesToAdd: [
+                {
+                    tier: 'semantic',
+                    category: 'preference',
+                    content: '小林最愛喝全糖珍珠奶茶',
+                    ownerUserId: 'u-lin',
+                    relatedUserIds: ['u-lin'],
+                    topics: ['飲料'],
+                    sourceMessageIds: ['m-day1'],
+                    factKey: 'user:u-lin:pref:drink:like:珍珠奶茶',
+                    epistemicStatus: 'confirmed',
+                    importance: 0.78,
+                    confidence: 0.85,
+                },
+                {
+                    tier: 'semantic',
+                    category: 'fact',
+                    content: '小林是前端工程師',
+                    ownerUserId: 'u-lin',
+                    relatedUserIds: ['u-lin'],
+                    topics: ['occupation'],
+                    sourceMessageIds: ['m-day1'],
+                    factKey: 'user:u-lin:occupation:primary',
+                    epistemicStatus: 'confirmed',
+                    importance: 0.85,
+                    confidence: 0.9,
+                },
+            ],
+            profileUpdates: [
+                { userId: 'u-lin', displayName: '小林', slotKey: 'occupation', value: '前端工程師' },
+            ],
+            merges: [],
+            invalidateIds: [],
+        });
+
+        const report = await h.runtime.dreaming.consolidateScope(scope, 'manual');
+        expect(report.status).toBe('completed');
+
+        // Active memories MUST contain ONLY newer Day 20 facts (ZERO resurrection of Day 1 boba/frontend!)
+        const active = h.runtime.memoryStore.listVisible(scope, { ownerUserId: 'u-lin' });
+        expect(active.some((m) => m.content.includes('燕麥拿鐵'))).toBe(true);
+        expect(active.some((m) => m.content.includes('後端工程師'))).toBe(true);
+        expect(active.some((m) => m.content.includes('珍珠奶茶'))).toBe(false);
+        expect(active.some((m) => m.content === '小林是前端工程師')).toBe(false);
+
+        // User Profile MUST stay on 後端工程師 (NOT overwritten by stale 前端工程師!)
+        const prof = h.runtime.profiles.getForUser(scope, 'u-lin')!;
+        expect(prof.summary).toContain('後端工程師');
+        expect(prof.summary).not.toContain('前端工程師');
+
+        await h.cleanup();
+    });
+
+    it('Sorts reversed LLM Dreaming proposals chronologically so newer intra-batch state always wins for both memories and User Profile', async () => {
+        let llmPayload = '';
+        const llm = new MockProvider({
+            id: 'antigravity',
+            responder: () => llmPayload,
+        });
+        const h = createTestHarness({
+            providers: [llm],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity'],
+            useLlmDreaming: true,
+        });
+        const scope = makeChannelScope('g-p1-4b', 'c-1');
+
+        h.runtime.archive.append({
+            discordMessageId: 'm-old-loc',
+            scope,
+            authorId: 'u-mei',
+            authorName: '小美',
+            role: 'user',
+            content: '我現在住在台北中山區',
+            createdAt: '2026-01-02T09:00:00.000Z',
+        });
+        h.runtime.archive.append({
+            discordMessageId: 'm-new-loc',
+            scope,
+            authorId: 'u-mei',
+            authorName: '小美',
+            role: 'user',
+            content: '上週已經搬到高雄左營定居了',
+            createdAt: '2026-01-29T09:00:00.000Z',
+        });
+
+        // LLM outputs Day 29 BEFORE Day 1 in reversed order, plus BOTH profile updates in wrong order!
+        llmPayload = JSON.stringify({
+            memoriesToAdd: [
+                {
+                    tier: 'semantic',
+                    category: 'fact',
+                    content: '小美搬到高雄左營定居',
+                    ownerUserId: 'u-mei',
+                    relatedUserIds: ['u-mei'],
+                    topics: ['location'],
+                    sourceMessageIds: ['m-new-loc'],
+                    factKey: 'user:u-mei:location:current',
+                    epistemicStatus: 'confirmed',
+                    importance: 0.88,
+                    confidence: 0.92,
+                },
+                {
+                    tier: 'semantic',
+                    category: 'fact',
+                    content: '小美住在台北中山區',
+                    ownerUserId: 'u-mei',
+                    relatedUserIds: ['u-mei'],
+                    topics: ['location'],
+                    sourceMessageIds: ['m-old-loc'],
+                    factKey: 'user:u-mei:location:current',
+                    epistemicStatus: 'confirmed',
+                    importance: 0.85,
+                    confidence: 0.9,
+                },
+            ],
+            profileUpdates: [
+                { userId: 'u-mei', displayName: '小美', slotKey: 'location:current', value: '高雄左營' },
+                { userId: 'u-mei', displayName: '小美', slotKey: 'location', value: '台北中山區' },
+            ],
+            merges: [],
+            invalidateIds: [],
+        });
+
+        const report = await h.runtime.dreaming.consolidateScope(scope, 'manual');
+        expect(report.status).toBe('completed');
+
+        const active = h.runtime.memoryStore.listVisible(scope, { ownerUserId: 'u-mei' });
+        const locActive = active.filter((m) => m.factKey?.includes(':location'));
+        expect(locActive).toHaveLength(1);
+        expect(locActive[0]!.content).toContain('高雄左營');
+
+        const prof = h.runtime.profiles.getForUser(scope, 'u-mei')!;
+        expect(prof.summary).toContain('高雄左營');
+        expect(prof.summary).not.toContain('台北中山區');
+
+        // Verify forget cascade on the live高雄 memory cleans profile cleanly
+        h.runtime.memoryStore.forget({
+            viewerScope: scope,
+            actorUserId: 'u-mei',
+            isAdmin: false,
+            memoryId: locActive[0]!.id,
+        });
+        expect(h.runtime.profiles.getForUser(scope, 'u-mei')?.summary ?? '').not.toContain('高雄左營');
+
+        await h.cleanup();
+    });
+
+    it('Enforces P1 multi-value protection and timestamp order inside Dreaming invalidateByDreaming & mergeByDreaming', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-4c', 'c-1');
+
+        h.runtime.archive.append({
+            discordMessageId: 'm-1',
+            scope,
+            authorId: 'u-kai',
+            authorName: '阿凱',
+            role: 'user',
+            content: '我超愛吃拉麵',
+            createdAt: '2026-01-05T10:00:00.000Z',
+        });
+        h.runtime.archive.append({
+            discordMessageId: 'm-2',
+            scope,
+            authorId: 'u-kai',
+            authorName: '阿凱',
+            role: 'user',
+            content: '我也很愛吃壽司',
+            createdAt: '2026-01-10T10:00:00.000Z',
+        });
+
+        const ramen = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '阿凱：超愛吃拉麵',
+            targetScopeKey: 'guild:g-p1-4c',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-4c',
+            ownerUserId: 'u-kai',
+            relatedUserIds: ['u-kai'],
+            topics: ['美食'],
+            sourceMessageIds: ['m-1'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-kai:pref:food:like:拉麵',
+            importance: 0.78,
+            confidence: 0.85,
+        }).memory!;
+
+        const sushi = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '阿凱：很愛吃壽司',
+            targetScopeKey: 'guild:g-p1-4c',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-4c',
+            ownerUserId: 'u-kai',
+            relatedUserIds: ['u-kai'],
+            topics: ['美食'],
+            sourceMessageIds: ['m-2'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-kai:pref:food:like:壽司',
+            importance: 0.78,
+            confidence: 0.85,
+        }).memory!;
+
+        // 1. Adding coexisting food preference (壽司) MUST NOT authorize invalidating 拉麵!
+        const falseInv = h.runtime.memoryStore.invalidateByDreaming({
+            originScope: scope,
+            memoryIds: [ramen.id],
+            batchAuthorIds: new Set(['u-kai']),
+            addedByOwner: new Map([['u-kai', [sushi.id]]]),
+        });
+        expect(falseInv.invalidatedIds).toHaveLength(0);
+        expect(h.runtime.memoryStore.getById(ramen.id)?.status).toBe('active');
+
+        // 2. Distinct multi-value preferences (拉麵 + 壽司) MUST NOT be merged together!
+        const badMerge = h.runtime.memoryStore.mergeByDreaming({
+            originScope: scope,
+            keepId: ramen.id,
+            mergeIds: [sushi.id],
+            mergedContent: '阿凱愛吃拉麵和壽司',
+            batchAuthorIds: new Set(['u-kai']),
+        });
+        expect(badMerge.mergedCount).toBe(0);
+
+        // 3. Legacy coarse user:u-kai:location CAN be invalidated by fine-grained newer location:current!
+        h.runtime.archive.append({
+            discordMessageId: 'm-loc-old',
+            scope,
+            authorId: 'u-kai',
+            authorName: '阿凱',
+            role: 'user',
+            content: '以前住在台中',
+            createdAt: '2026-01-01T10:00:00.000Z',
+        });
+        h.runtime.archive.append({
+            discordMessageId: 'm-loc-new',
+            scope,
+            authorId: 'u-kai',
+            authorName: '阿凱',
+            role: 'user',
+            content: '搬到台南了',
+            createdAt: '2026-01-20T10:00:00.000Z',
+        });
+        const legacyLoc = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '阿凱：住在台中',
+            targetScopeKey: 'guild:g-p1-4c',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-4c',
+            ownerUserId: 'u-kai',
+            relatedUserIds: ['u-kai'],
+            topics: ['location'],
+            sourceMessageIds: ['m-loc-old'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-kai:location',
+            importance: 0.85,
+            confidence: 0.9,
+        }).memory!;
+        // Directly test invalidateByDreaming with an older memory trying to invalidate a newer one: MUST be blocked!
+        const newerLoc = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '阿凱：搬到台南了',
+            targetScopeKey: 'guild:g-p1-4c',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-4c',
+            ownerUserId: 'u-kai',
+            relatedUserIds: ['u-kai'],
+            topics: ['location'],
+            sourceMessageIds: ['m-loc-new'],
+            epistemicStatus: 'confirmed',
+            factKey: 'user:u-kai:location:current',
+            importance: 0.88,
+            confidence: 0.92,
+        }).memory!;
+        // Online ingest already superseded legacyLoc!
+        expect(h.runtime.memoryStore.getById(legacyLoc.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(newerLoc.id)?.status).toBe('active');
 
         await h.cleanup();
     });

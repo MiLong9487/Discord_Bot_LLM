@@ -426,6 +426,23 @@ export function inferExplicitFactSlot(ownerUserId: string, body: string): Inferr
     return null;
 }
 
+const PURE_CJK_RE = /^[\u4e00-\u9fff]+$/;
+
+/**
+ * General Chinese compound-word abbreviation check on normalized subject slugs
+ * (e.g. "珍奶" <-> "珍珠奶茶", "手遊" <-> "手機遊戲", "筆電" <-> "筆記型電腦"):
+ * matches strictly when a 2-char CJK slug shares the head character and contains the
+ * second character in order inside a 3–6 char CJK compound slug.
+ */
+function isCjkSlugAbbreviation(a: string, b: string): boolean {
+    if (!PURE_CJK_RE.test(a) || !PURE_CJK_RE.test(b)) return false;
+    const charsA = Array.from(a);
+    const charsB = Array.from(b);
+    const [shortC, longC] = charsA.length <= charsB.length ? [charsA, charsB] : [charsB, charsA];
+    if (shortC.length !== 2 || longC.length < 3 || longC.length > 6) return false;
+    return shortC[0] === longC[0] && longC.indexOf(shortC[1]!, 1) !== -1;
+}
+
 function subjectsMatch(a: string | undefined, b: string | undefined, contentB: string): boolean {
     if (!a) return false;
     const normA = a.toLowerCase();
@@ -434,6 +451,7 @@ function subjectsMatch(a: string | undefined, b: string | undefined, contentB: s
         if (normA === normB) return true;
         if (Array.from(normA).length >= 2 && Array.from(normB).length >= 2) {
             if (normA.includes(normB) || normB.includes(normA)) return true;
+            if (isCjkSlugAbbreviation(normA, normB)) return true;
         }
     }
     if (Array.from(normA).length >= 2 && contentB.toLowerCase().includes(normA)) {

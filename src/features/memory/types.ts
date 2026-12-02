@@ -64,6 +64,8 @@ export interface MemoryCandidate {
   relatedUserIds: string[];
   topics: string[];
   sourceMessageIds: string[];
+  /** Optional ISO-8601 timestamp of the latest source message for out-of-order ingestion guards. */
+  sourceTimestamp?: string;
   epistemicStatus: EpistemicStatus;
   factKey?: string;
   profileSlot?: {

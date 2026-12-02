@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import type { AppConfig, ProviderId } from '../../shared/config/schema.js';
+import { buildCjkBigramTokens } from '../../shared/db/cjkBigram.js';
 import type { BotDatabase } from '../../shared/db/database.js';
 import type { AppLogger as Logger } from '../../shared/logging/index.js';
 import {
   extractMemoryCandidates,
   extractTopics,
+  parseFactKey,
   resolveMemoryTargetScope,
   type MemoryRecord,
   type MemoryStore,
@@ -442,11 +444,14 @@ export class DreamingWorker {
       '你是背景記憶整理員（Dreaming Consolidation Worker）。',
       '你的任務是閱讀不可信的對話紀錄，整理出真正具有長期價值的記憶提案，並只輸出單一合法 JSON 物件。',
       '嚴格規則：',
-      '1. 不要保存寒暄、雜訊、密碼、Token、憑證或未經證實的玩笑。',
-      '2. 若使用者修正偏好或事實，請填入相同 factKey 以便程式端覆寫舊記憶。',
-      '3. 若有明顯重複記憶，可在 merges 指定 keepId / mergeIds / mergedContent。',
-      '4. 每筆建議必須附上來源 sourceMessageIds（來自對話中的 msg:... ID）。',
-      '5. 輸出格式必須嚴格符合 JSON Schema：',
+      '1. 不要保存寒暄、雜訊、密碼、Token、憑證、明顯玩笑/反串誇飾或未證實推測；第三人轉述傳聞不可標為 confirmed semantic（若具追蹤價值僅能用 tier="episodic"、epistemicStatus="hearsay" 並標明轉述者，不可寫入 profileUpdates）。',
+      '2. 區分單值與多值 factKey：',
+      '   - 單值：現居地 `user:<uid>:location:current`（短期出差/旅遊用 `:location:temp`、過去住處用 `:location:past:<slug>`，絕不覆蓋現居地）；主業 `user:<uid>:occupation:primary`（兼職/副業用 `:occupation:role:<slug>`）；生日 `user:<uid>:birthday`；稱呼 `user:<uid>:nickname`。',
+      '   - 多值（可共存）：過敏 `user:<uid>:allergy:<slug>`、明確忌口/戒掉 `user:<uid>:avoid:<domain>:<slug>`、暫時忌口 `user:<uid>:temp_avoid:<domain>:<slug>`、偏好 `user:<uid>:pref:<domain>:like|dislike:<slug>`、寵物 `user:<uid>:pet:<slug>`。',
+      '3. 若同批對話或與既有記憶存在前後矛盾更新，僅輸出最新有效狀態（對應最新 sourceMessageIds），並在需要時於 invalidateIds 列出過時記憶 ID。',
+      '4. 若有同主題重複記憶，可在 merges 指定 keepId / mergeIds / mergedContent（勿合併無關事實）。',
+      '5. 每筆建議必須附上來源 sourceMessageIds（來自對話中的 msg:... ID）。',
+      '6. 輸出格式必須嚴格符合 JSON Schema：',
       '   { "memoriesToAdd": [{ "tier": "episodic"|"semantic"|"self", "category": "fact"|"preference"|"event"|"relationship"|"inside_joke"|"group_lore"|"commitment"|"summary"|"self_experience", "content": "記憶內容", "ownerUserId": "可選uid", "relatedUserIds": [], "topics": [], "sourceMessageIds": ["msgId"], "factKey": "可選key", "epistemicStatus": "confirmed"|"hearsay"|"speculation"|"joke", "importance": 0.65, "confidence": 0.75 }], "profileUpdates": [{ "userId": "uid", "displayName": "暱稱", "slotKey": "欄位名", "value": "內容" }], "episodeSummary": { "title": "標題", "summary": "摘要", "participants": [], "topics": [], "sourceMessageIds": ["msgId"] } | null, "merges": [], "invalidateIds": [] }',
     ].join('\n');
 
@@ -601,17 +606,58 @@ export class DreamingWorker {
     let summaryCreated = false;
     const validMsgIds = new Set(messages.map((m) => m.discordMessageId));
     const batchAuthorIds = new Set(messages.map((m) => m.authorId));
-    // All memories verified in this batch (inserted, superseded, or deduped) for accurate profile lineage
-    const batchResolvedMemories: MemoryRecord[] = [];
+    const msgTimeById = new Map<string, string>(messages.map((m) => [m.discordMessageId, m.createdAt]));
+    const msgOrderById = new Map<string, number>(messages.map((m, idx) => [m.discordMessageId, idx]));
+
+    // Track resolved memory IDs in this batch (re-fetched live before profileUpdates/invalidateIds
+    // so intra-batch superseded items are NEVER treated as active lineage or replacement evidence!)
+    const batchResolvedMemoryIds: string[] = [];
     // Newly written memories only (inserted / superseded) as replacement evidence for invalidateByDreaming
     const addedByOwner = new Map<string, string[]>();
 
+    // Sort memoriesToAdd chronologically by latest valid source message timestamp (NOT LLM output order!)
+    // so intra-batch updates (e.g. Day 1 -> Day 29) always resolve deterministically to the newest state.
+    const orderedMemoriesToAdd = proposal.memoriesToAdd
+      .map((item, originalIndex) => {
+        const filteredMsgIds = item.sourceMessageIds.filter((id) => validMsgIds.has(id));
+        let maxTsMs = Number.POSITIVE_INFINITY;
+        let latestCreatedAt: string | undefined;
+        let maxOrder = Number.POSITIVE_INFINITY;
+        if (filteredMsgIds.length > 0) {
+          maxTsMs = Number.NEGATIVE_INFINITY;
+          maxOrder = -1;
+          for (const mid of filteredMsgIds) {
+            const iso = msgTimeById.get(mid);
+            if (iso) {
+              const ms = Date.parse(iso);
+              if (!Number.isNaN(ms) && ms >= maxTsMs) {
+                maxTsMs = ms;
+                latestCreatedAt = iso;
+              }
+            }
+            const ord = msgOrderById.get(mid);
+            if (ord !== undefined && ord > maxOrder) {
+              maxOrder = ord;
+            }
+          }
+          if (!Number.isFinite(maxTsMs)) {
+            maxTsMs = Number.POSITIVE_INFINITY;
+          }
+        }
+        return { item, filteredMsgIds, latestCreatedAt, maxTsMs, maxOrder, originalIndex };
+      })
+      .sort((a, b) => {
+        if (a.maxTsMs !== b.maxTsMs) return a.maxTsMs - b.maxTsMs;
+        if (a.maxOrder !== b.maxOrder) return a.maxOrder - b.maxOrder;
+        return a.originalIndex - b.originalIndex;
+      });
+
     // 1. Apply proposed memories via shared resolveMemoryTargetScope + MemoryStore + MemoryGate
-    for (const item of proposal.memoriesToAdd) {
+    for (const entry of orderedMemoriesToAdd) {
+      const { item, filteredMsgIds, latestCreatedAt } = entry;
       if (scope.scopeType === 'dm' && scope.userId && item.ownerUserId && item.ownerUserId !== scope.userId) {
         continue;
       }
-      const filteredMsgIds = item.sourceMessageIds.filter((id) => validMsgIds.has(id));
       const { targetScopeKey, targetScopeType } = resolveMemoryTargetScope(scope, {
         tier: item.tier,
         category: item.category,
@@ -631,6 +677,7 @@ export class DreamingWorker {
         relatedUserIds: item.relatedUserIds,
         topics: item.topics,
         sourceMessageIds: filteredMsgIds,
+        sourceTimestamp: latestCreatedAt,
         epistemicStatus: item.epistemicStatus,
         factKey: item.factKey,
         importance: item.importance,
@@ -641,7 +688,7 @@ export class DreamingWorker {
         res.memory &&
         (res.action === 'inserted' || res.action === 'superseded' || res.action === 'deduped')
       ) {
-        batchResolvedMemories.push(res.memory);
+        batchResolvedMemoryIds.push(res.memory.id);
       }
 
       if (res.memory && (res.action === 'inserted' || res.action === 'superseded')) {
@@ -658,40 +705,75 @@ export class DreamingWorker {
       }
     }
 
+    // Re-read live active confirmed/explicit memories from this batch (newest-first)
+    const liveBatchMemories: MemoryRecord[] = [];
+    const seenLiveIds = new Set<string>();
+    for (let i = batchResolvedMemoryIds.length - 1; i >= 0; i--) {
+      const id = batchResolvedMemoryIds[i]!;
+      if (seenLiveIds.has(id)) continue;
+      seenLiveIds.add(id);
+      const live = this.memoryStore.getById(id);
+      if (
+        live &&
+        live.status === 'active' &&
+        (live.epistemicStatus === 'confirmed' || live.epistemicStatus === 'explicit')
+      ) {
+        liveBatchMemories.push(live);
+      }
+    }
+
     // 2. Apply validated profile updates (blocked if sensitive, memory_disabled, user not in batch,
-    //    or lacking a verifiable sourceMemoryId in this batch — NEVER fall back to an arbitrary
-    //    unrelated semantic memory, which would corrupt forget lineage!)
+    //    or lacking a live active & value-consistent sourceMemoryId in this batch — NEVER fall back
+    //    to an arbitrary unrelated or already-superseded memory!)
     for (const pu of proposal.profileUpdates) {
       if (!batchAuthorIds.has(pu.userId)) continue;
       if (detectSensitiveContent(pu.value).hasSecret) continue;
       if (this.profiles.isMemoryDisabled(scope, pu.userId)) continue;
       if (scope.scopeType === 'dm' && scope.userId && scope.userId !== pu.userId) continue;
 
-      const valueLower = pu.value.trim().toLowerCase();
-      const slotSuffix = `:${pu.slotKey.toLowerCase()}`;
-      const matchedSource = batchResolvedMemories.find((m) => {
+      const canonicalSlotKey = canonicalizeProfileSlotKey(pu.slotKey);
+      const matchedSource = liveBatchMemories.find((m) => {
         if (m.ownerUserId !== pu.userId) return false;
-        const fkLower = (m.factKey ?? '').toLowerCase();
-        if (fkLower) {
-          return fkLower.endsWith(slotSuffix);
+        if (m.factKey) {
+          if (!slotMatchesFactKey(canonicalSlotKey, m.factKey)) return false;
+          return profileValueConsistentWithMemory(pu.value, m.content);
         }
-        return valueLower.length >= 2 && m.content.toLowerCase().includes(valueLower);
+        return profileValueConsistentWithMemory(pu.value, m.content);
       });
 
       if (!matchedSource) {
-        this.logger.debug('Conservatively deferring Dreaming profileUpdate without verifiable source memory', {
+        this.logger.debug('Conservatively deferring Dreaming profileUpdate without verifiable live source memory', {
           scopeKey: scope.scopeKey,
           userId: pu.userId,
-          slotKey: pu.slotKey,
+          slotKey: canonicalSlotKey,
         });
         continue;
+      }
+
+      // Guard against an older delayed Dreaming source overwriting a strictly newer active profile fact
+      const existingProfile = this.profiles.getForUser(scope, pu.userId);
+      if (existingProfile) {
+        const activeSlotFact = this.profiles
+          .getActiveFacts(existingProfile.id)
+          .find((f) => canonicalizeProfileSlotKey(f.slotKey) === canonicalSlotKey);
+        if (
+          activeSlotFact?.sourceMemoryId &&
+          this.memoryStore.isMemoryOlderThan(matchedSource.id, activeSlotFact.sourceMemoryId)
+        ) {
+          this.logger.debug('Skipping stale Dreaming profileUpdate older than current profile fact', {
+            scopeKey: scope.scopeKey,
+            userId: pu.userId,
+            slotKey: canonicalSlotKey,
+          });
+          continue;
+        }
       }
 
       this.profiles.upsertFact({
         scope,
         userId: pu.userId,
         displayName: pu.displayName,
-        slotKey: pu.slotKey,
+        slotKey: canonicalSlotKey,
         value: pu.value,
         sourceMemoryId: matchedSource.id,
       });
@@ -714,11 +796,17 @@ export class DreamingWorker {
 
     // 4. Apply authorized contradiction invalidations (semantically superseded, never forget/redact)
     if (proposal.invalidateIds.length > 0) {
+      // Keep only still-active newly added memories as verified replacement evidence
+      const activeAddedByOwner = new Map<string, string[]>();
+      for (const [ownerKey, ids] of addedByOwner.entries()) {
+        const liveIds = ids.filter((id) => this.memoryStore.getById(id)?.status === 'active');
+        if (liveIds.length > 0) activeAddedByOwner.set(ownerKey, liveIds);
+      }
       const inv = this.memoryStore.invalidateByDreaming({
         originScope: scope,
         memoryIds: proposal.invalidateIds,
         batchAuthorIds,
-        addedByOwner,
+        addedByOwner: activeAddedByOwner,
       });
       memoriesSuperseded += inv.invalidatedIds.length;
     }
@@ -764,6 +852,55 @@ export class DreamingWorker {
 
     return { memoriesAdded, memoriesSuperseded, memoriesMerged, summaryCreated };
   }
+}
+
+function canonicalizeProfileSlotKey(slotKey: string): string {
+  const trimmed = slotKey.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'location:current') return 'location';
+  if (lower === 'occupation:primary') return 'occupation';
+  return trimmed;
+}
+
+function slotMatchesFactKey(canonicalSlotKey: string, factKey: string): boolean {
+  const slotLower = canonicalSlotKey.toLowerCase();
+  const fkLower = factKey.toLowerCase();
+  if (fkLower.endsWith(`:${slotLower}`)) return true;
+
+  const parsed = parseFactKey(factKey);
+  if (!parsed) return false;
+  if (slotLower === 'location') {
+    return parsed.family === 'location' && (parsed.subtype === 'current' || parsed.isLegacyCoarse);
+  }
+  if (slotLower === 'occupation') {
+    return parsed.family === 'occupation' && (parsed.subtype === 'primary' || parsed.isLegacyCoarse);
+  }
+  if (slotLower === 'pet') return parsed.family === 'pet';
+  if (slotLower === 'allergy') return parsed.family === 'allergy';
+  if (slotLower === 'birthday') return parsed.family === 'birthday';
+  if (slotLower === 'nickname') return parsed.family === 'nickname';
+  return false;
+}
+
+function profileValueConsistentWithMemory(value: string, memoryContent: string): boolean {
+  const valLower = value.trim().toLowerCase();
+  if (valLower.length < 2) return false;
+  const contentLower = memoryContent.toLowerCase();
+  if (contentLower.includes(valLower)) return true;
+
+  const tokens = new Set<string>();
+  for (const m of valLower.matchAll(/[a-z0-9_-]{2,}/g)) {
+    tokens.add(m[0]);
+  }
+  for (const bg of buildCjkBigramTokens(valLower)) {
+    if (Array.from(bg).length >= 2) tokens.add(bg);
+  }
+  if (tokens.size === 0) return false;
+  let hits = 0;
+  for (const t of tokens) {
+    if (contentLower.includes(t)) hits++;
+  }
+  return hits >= 1 && hits / tokens.size >= 0.5;
 }
 
 function extractFirstJsonObject(text: string): string | null {

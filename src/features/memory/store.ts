@@ -102,6 +102,35 @@ export class MemoryStore {
         return { action: 'rejected', reason: 'previously_forgotten_fingerprint' } as IngestResult;
       }
 
+      // 1b. Prevent delayed Dreaming / re-extraction from resurrecting a memory from the exact same
+      //     source utterance that was already superseded by a newer update. (Genuine future
+      //     re-affirmation from a brand-new message ID has a new fingerprint/sourceMessageIds and succeeds.)
+      const supersededFp = this.db.sqlite
+        .prepare(
+          `SELECT id FROM memories
+           WHERE scope_key = ? AND source_fingerprint = ? AND status = 'superseded'
+           LIMIT 1`,
+        )
+        .get(candidate.targetScopeKey, sourceFingerprint) as { id?: string } | undefined;
+      if (supersededFp?.id) {
+        return { action: 'rejected', reason: 'previously_superseded_source' } as IngestResult;
+      }
+      if (candidate.sourceMessageIds.length > 0) {
+        const incomingSrcSet = new Set(candidate.sourceMessageIds);
+        const supersededSameHashRows = this.db.sqlite
+          .prepare(
+            `SELECT source_message_ids FROM memories
+             WHERE scope_key = ? AND normalized_hash = ? AND status = 'superseded'`,
+          )
+          .all(candidate.targetScopeKey, normalizedHash) as Array<{ source_message_ids: string }>;
+        for (const row of supersededSameHashRows) {
+          const prevSources = parseJsonStrArray(row.source_message_ids);
+          if (prevSources.some((mid) => incomingSrcSet.has(mid))) {
+            return { action: 'rejected', reason: 'previously_superseded_source' } as IngestResult;
+          }
+        }
+      }
+
       // 2. Exact normalized hash deduplication within target scope (plus verifiable provenance-matched
       //    legacy cross-scope twins within readable guild scopes: same owner + same hash + shared sourceMessageId)
       let duplicate = this.db.sqlite
@@ -193,13 +222,71 @@ export class MemoryStore {
                 .all(candidate.targetScopeKey)
         ) as Array<Record<string, unknown>>;
 
-        const resolution = resolveSupersededMemoriesForCandidate(
-          candidate,
-          activeRows.map(mapMemoryRow),
-        );
+        const activeMemories = activeRows.map(mapMemoryRow);
+        const resolution = resolveSupersededMemoriesForCandidate(candidate, activeMemories);
         if (resolution.blockOverwriteReason) {
           return { action: 'rejected', reason: resolution.blockOverwriteReason } as IngestResult;
         }
+
+        // 3b. Out-of-order source-timestamp guard: delayed Dreaming processing an older message
+        //     MUST NEVER overwrite or resurrect a fact contradicted by a strictly newer active memory!
+        const incomingTsMs = this.resolveSourceTimestampMs(
+          candidate.sourceMessageIds,
+          candidate.sourceTimestamp,
+        );
+        if (incomingTsMs !== null) {
+          const supersededSet = new Set(resolution.supersededIds);
+          let syntheticIncoming: MemoryRecord | null = null;
+          for (const old of activeMemories) {
+            const oldTsMs = this.resolveMemoryTimestampMs(old);
+            if (oldTsMs === null || oldTsMs <= incomingTsMs) continue;
+
+            // Direction 1: older delayed candidate tries to supersede a newer active memory
+            if (supersededSet.has(old.id)) {
+              return { action: 'rejected', reason: 'stale_out_of_order_source' } as IngestResult;
+            }
+
+            // Direction 2: newer active memory already supersedes this older delayed candidate
+            // (e.g. active newer "改喝燕麥拿鐵，戒掉珍奶" vs delayed older rephrased "愛喝珍珠奶茶")
+            if (!syntheticIncoming) {
+              syntheticIncoming = {
+                id: '__incoming__',
+                tier: candidate.tier,
+                category: candidate.category,
+                content,
+                normalizedHash,
+                scopeKey: candidate.targetScopeKey,
+                scopeType: candidate.targetScopeType,
+                guildId: candidate.guildId ?? null,
+                channelId: candidate.channelId ?? null,
+                ownerUserId: candidate.ownerUserId ?? null,
+                relatedUserIds: candidate.relatedUserIds,
+                topics: candidate.topics,
+                sourceMessageIds: candidate.sourceMessageIds,
+                sourceFingerprint,
+                epistemicStatus: candidate.epistemicStatus,
+                status: 'active',
+                supersededBy: null,
+                factKey: candidate.factKey ?? null,
+                importance: candidate.importance,
+                confidence: candidate.confidence,
+                recallCount: 0,
+                lastRecalledAt: null,
+                expiresAt: candidate.expiresAt ?? null,
+                createdAt: now,
+                updatedAt: now,
+              };
+            }
+            const reverseRes = resolveSupersededMemoriesForCandidate(
+              memoryRecordToCandidate(old),
+              [syntheticIncoming],
+            );
+            if (reverseRes.supersededIds.includes('__incoming__')) {
+              return { action: 'rejected', reason: 'stale_out_of_order_source' } as IngestResult;
+            }
+          }
+        }
+
         supersededIds = resolution.supersededIds;
         if (resolution.skipProfileUpdate) {
           skipProfileUpdate = true;
@@ -806,16 +893,26 @@ export class MemoryStore {
         }
 
         // 2. Owner & verifiable replacement evidence check (conservative: adding an unrelated fact
-        //    such as a game preference MUST NEVER authorize invalidating allergy/location/occupation).
+        //    such as a game preference MUST NEVER authorize invalidating allergy/location/occupation,
+        //    and an older delayed source MUST NEVER invalidate a newer active memory).
+        const isRepNotOlder = (oldMem: MemoryRecord, rep: MemoryRecord): boolean => {
+          const oldTs = this.resolveMemoryTimestampMs(oldMem);
+          const repTs = this.resolveMemoryTimestampMs(rep);
+          if (oldTs !== null && repTs !== null && repTs < oldTs) {
+            return false;
+          }
+          return true;
+        };
+
         let verifiedReplacement: MemoryRecord | null = null;
         if (mem.ownerUserId) {
           if (!input.batchAuthorIds.has(mem.ownerUserId)) continue;
           const ownerCandidates = replacementsByOwner.get(mem.ownerUserId) ?? [];
-          verifiedReplacement = findVerifiedReplacement(mem, ownerCandidates);
+          verifiedReplacement = findVerifiedReplacement(mem, ownerCandidates, isRepNotOlder);
         } else {
           // Unowned fact: must live strictly in originScope and match a verified replacement in originScope
           if (!inExactOrigin) continue;
-          verifiedReplacement = findVerifiedReplacement(mem, originScopeReplacements);
+          verifiedReplacement = findVerifiedReplacement(mem, originScopeReplacements, isRepNotOlder);
         }
 
         if (!verifiedReplacement || verifiedReplacement.id === mem.id) continue;
@@ -1017,6 +1114,49 @@ export class MemoryStore {
       }
     });
     return expired.length;
+  }
+
+  public isMemoryOlderThan(olderMemoryId: string, newerMemoryId: string): boolean {
+    if (olderMemoryId === newerMemoryId) return false;
+    const older = this.getById(olderMemoryId);
+    const newer = this.getById(newerMemoryId);
+    if (!older || !newer) return false;
+    const olderTs = this.resolveMemoryTimestampMs(older);
+    const newerTs = this.resolveMemoryTimestampMs(newer);
+    return olderTs !== null && newerTs !== null && olderTs < newerTs;
+  }
+
+  private resolveSourceTimestampMs(
+    sourceMessageIds: readonly string[],
+    explicitIso?: string,
+  ): number | null {
+    const cleanIds = sourceMessageIds.filter(Boolean);
+    if (cleanIds.length > 0) {
+      const ph = cleanIds.map(() => '?').join(',');
+      const row = this.db.sqlite
+        .prepare(`SELECT MAX(created_at) AS max_ts FROM messages WHERE discord_message_id IN (${ph})`)
+        .get(...cleanIds) as { max_ts?: string | null } | undefined;
+      if (row?.max_ts) {
+        const parsed = Date.parse(row.max_ts);
+        if (!Number.isNaN(parsed)) return parsed;
+      }
+    }
+    if (explicitIso) {
+      const parsed = Date.parse(explicitIso);
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+    return null;
+  }
+
+  private resolveMemoryTimestampMs(mem: MemoryRecord): number | null {
+    if (mem.sourceMessageIds.length > 0) {
+      return this.resolveSourceTimestampMs(mem.sourceMessageIds);
+    }
+    if (mem.epistemicStatus === 'explicit') {
+      const parsed = Date.parse(mem.createdAt);
+      return Number.isNaN(parsed) ? null : parsed;
+    }
+    return null;
   }
 
   private linkSources(memoryId: string, sourceMessageIds: string[]): void {
@@ -1234,31 +1374,100 @@ function shareSourceProvenance(a: MemoryRecord, b: MemoryRecord): boolean {
   return b.sourceMessageIds.some((id) => aSet.has(id));
 }
 
+function memoryRecordToCandidate(mem: MemoryRecord): MemoryCandidate {
+  return {
+    tier: mem.tier,
+    category: mem.category,
+    content: mem.content,
+    targetScopeKey: mem.scopeKey,
+    targetScopeType: mem.scopeType,
+    guildId: mem.guildId ?? undefined,
+    channelId: mem.channelId ?? undefined,
+    ownerUserId: mem.ownerUserId ?? undefined,
+    relatedUserIds: mem.relatedUserIds,
+    topics: mem.topics,
+    sourceMessageIds: mem.sourceMessageIds,
+    epistemicStatus: mem.epistemicStatus,
+    factKey: mem.factKey ?? undefined,
+    importance: mem.importance,
+    confidence: mem.confidence,
+    expiresAt: mem.expiresAt ?? undefined,
+  };
+}
+
 /**
  * Verifies whether any newly added memory in the current Dreaming batch provides concrete
- * replacement evidence for `oldMem` (same factKey/family, shared provenance, or explicit update
- * semantics with topical/content overlap). Conservative: returns null when ambiguous so unrelated
- * facts are never invalidated.
+ * replacement evidence for `oldMem` (same factKey/family, P1 slot-supersede approval, shared
+ * provenance, or explicit update semantics with topical/content overlap). Conservative: returns
+ * null when ambiguous or when the candidate is older than `oldMem`, so unrelated or newer facts
+ * are never invalidated.
  */
 function findVerifiedReplacement(
   oldMem: MemoryRecord,
   candidates: readonly MemoryRecord[],
+  isRepNotOlder: (oldMem: MemoryRecord, rep: MemoryRecord) => boolean = () => true,
 ): MemoryRecord | null {
   if (candidates.length === 0) return null;
 
-  // 1. Exact factKey match always wins cleanly
+  const eligible = candidates.filter(
+    (c) =>
+      c.id !== oldMem.id &&
+      (c.epistemicStatus === 'confirmed' || c.epistemicStatus === 'explicit') &&
+      isRepNotOlder(oldMem, c),
+  );
+  if (eligible.length === 0) return null;
+
+  // 1. Exact factKey match (except protected stable birthday without correction)
   if (oldMem.factKey) {
-    const exactKey = candidates.find((c) => c.id !== oldMem.id && c.factKey === oldMem.factKey);
+    const exactKey = eligible.find((c) => {
+      if (c.factKey !== oldMem.factKey) return false;
+      const check = resolveSupersededMemoriesForCandidate(memoryRecordToCandidate(c), [oldMem]);
+      return !check.blockOverwriteReason;
+    });
     if (exactKey) return exactKey;
   }
 
+  // 2. Shared P1 factSlots supersede authorization (handles fine-grained <-> legacy coarse keys,
+  //    cross-polarity updates, abandoned-subject switches, and career transitions cleanly!)
+  for (const rep of eligible) {
+    if (!rep.factKey) continue;
+    const slotRes = resolveSupersededMemoriesForCandidate(memoryRecordToCandidate(rep), [oldMem]);
+    if (slotRes.supersededIds.includes(oldMem.id)) {
+      return rep;
+    }
+  }
+
+  const parsedOld = parseFactKey(oldMem.factKey);
   const oldFamilies = inferMemoryFactFamilies(oldMem);
   const oldTokens = extractSubstantiveTokens(oldMem.content);
 
-  for (const rep of candidates) {
-    if (rep.id === oldMem.id) continue;
-    // Distinct explicit factKeys NEVER supersede each other (e.g. pref:game cannot replace location/allergy)
-    if (oldMem.factKey && rep.factKey && oldMem.factKey !== rep.factKey) continue;
+  for (const rep of eligible) {
+    const parsedRep = parseFactKey(rep.factKey);
+
+    // If BOTH memories carry structured P1 FactKeys, enforce strict family & multi-value isolation:
+    // adding a second coexisting food/game/allergy/pet/temp-location MUST NEVER invalidate another!
+    if (parsedOld && parsedRep) {
+      if (parsedOld.family !== parsedRep.family) continue;
+      if (
+        parsedOld.family === 'allergy' ||
+        parsedOld.family === 'pet' ||
+        parsedOld.family.startsWith('pref:')
+      ) {
+        // Multi-value family already evaluated by Step 2 above; if not approved there, do NOT invalidate!
+        continue;
+      }
+      if (parsedOld.family === 'location' && (parsedRep.subtype === 'temp' || parsedRep.subtype === 'past')) {
+        continue;
+      }
+      if (parsedOld.family === 'birthday') {
+        continue;
+      }
+    }
+
+    // Unparsed distinct explicit factKeys NEVER supersede each other
+    if (oldMem.factKey && rep.factKey && !parsedOld && !parsedRep && oldMem.factKey !== rep.factKey) {
+      continue;
+    }
 
     const repFamilies = inferMemoryFactFamilies(rep);
     // Distinct known attribute families NEVER supersede each other
@@ -1266,8 +1475,15 @@ function findVerifiedReplacement(
       continue;
     }
 
-    // Verified evidence A: same inferred attribute family (e.g. old location -> new location)
-    if (oldFamilies.size > 0 && repFamilies.size > 0 && hasSetIntersection(oldFamilies, repFamilies)) {
+    // Verified evidence A: same inferred single-value attribute family when at least one side lacks structured factKey
+    if (
+      oldFamilies.size > 0 &&
+      repFamilies.size > 0 &&
+      hasSetIntersection(oldFamilies, repFamilies) &&
+      !oldFamilies.has('allergy') &&
+      !oldFamilies.has('pet') &&
+      ![...oldFamilies].some((f) => f.startsWith('pref:'))
+    ) {
       return rep;
     }
 
@@ -1289,12 +1505,33 @@ function findVerifiedReplacement(
 
 /**
  * Conservative relatedness guard for Dreaming merges: prevents combining unrelated facts
- * (e.g. allergy + gaming preference, or distinct fact slots) even when owned by the same user.
+ * (e.g. allergy + gaming preference, distinct multi-value preferences, or current + temp location)
+ * even when owned by the same user.
  */
 function areMemoriesMergeRelated(keep: MemoryRecord, target: MemoryRecord): boolean {
   if (keep.tier !== target.tier) return false;
   if (keep.factKey && target.factKey) {
-    return keep.factKey === target.factKey;
+    if (keep.factKey === target.factKey) return true;
+    const pKeep = parseFactKey(keep.factKey);
+    const pTarget = parseFactKey(target.factKey);
+    if (pKeep && pTarget && pKeep.family === pTarget.family) {
+      // Allow merging legacy coarse key with fine-grained key ONLY when subtype/stance are compatible
+      if (pKeep.isLegacyCoarse || pTarget.isLegacyCoarse) {
+        if (pKeep.family === 'location') {
+          return (pKeep.subtype ?? 'current') === (pTarget.subtype ?? 'current');
+        }
+        if (pKeep.family === 'occupation') {
+          return (pKeep.subtype ?? 'primary') === (pTarget.subtype ?? 'primary');
+        }
+        if (pKeep.family.startsWith('pref:')) {
+          const keepTokens = extractSubstantiveTokens(keep.content);
+          const targetTokens = extractSubstantiveTokens(target.content);
+          return countTokenOverlap(keepTokens, targetTokens) >= 1;
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   const keepFamilies = inferMemoryFactFamilies(keep);

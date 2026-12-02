@@ -234,13 +234,16 @@ function splitSemanticClauses(raw: string): SemanticClause[] {
     } else if (hasSelfPronoun) {
       activeSubject = 'self';
     } else if (isNewSentence) {
-      // A brand-new sentence without `我`/`I` defaults to 'self' only if it opens with an
-      // unmistakable first-person-implied predicate (e.g. "超愛吃...", "平常彈...", "改用...")
+      // A brand-new sentence without `我`/`I` stays `'self'` if it opens with an explicit
+      // continuation conjunction continuing a prior `'self'` sentence OR an unmistakable
+      // first-person-implied predicate (e.g. "超愛吃...", "平常彈...", "改用...")
+      const continuesSelf =
+        activeSubject === 'self' && /^(?:而且|另外|還有|順便|此外|然後|不過|但是|但)/.test(text);
       const impliedSelf =
-        /^(?:平常|週末|假日|早上|晚上|工作(?:主要)?|最近|現在|其實|已經|早就|完全|真的|對[^\s]{1,10}過敏|改(?:喝|吃|用|玩|做|當)|搬到|搬去|定居|轉職|戒掉|退坑|超愛|最愛|很愛|喜歡|討厭|不吃|不喝|叫我|老朋友都叫我|大家可以叫我|每天|每個禮拜|每週|冬天計畫|下週|明天)/i.test(
+        /^(?:平常|週末|假日|早上|晚上|工作(?:主要)?|最近|現在|其實|已經|早就|完全|真的|上個月|這個月|上週|這週|對[^\s]{1,10}過敏|改(?:喝|吃|用|玩|做|當)|搬到|搬去|定居|轉職|戒掉|退坑|超愛|最愛|很愛|喜歡|討厭|不吃|不喝|叫我|老朋友都叫我|大家可以叫我|每天|每個禮拜|每週|冬天計畫|下週|明天)/i.test(
           text,
         );
-      activeSubject = impliedSelf ? 'self' : 'other';
+      activeSubject = continuesSelf || impliedSelf ? 'self' : 'other';
     }
 
     const isQuestion = QUESTION_CLAUSE_RE.test(text);
@@ -564,7 +567,7 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
 
     // 4. Stable / structured personal facts (location, occupation, pet, birthday)
     const locMatch =
-      /(?:(?:^|我)(?:最近|這個月|上個月|這陣子|現在|目前|今天|昨天|已經|剛|真的|其實|後來|以前|曾經|老家|這週|下週|目前暫時|也){0,3})(?:住在|搬到|搬去|遷到|遷去|定居(?:在)?|目前在|現在在|出差去|暫住在|以前住過|曾經住在|老家在)\s*([^\s，,。！!？?；;]{2,20})/.exec(
+      /(?:(?:^|我|而且|另外|還有|此外|不過|但)(?:我)?(?:最近|這個月|上個月|上週|這週|這陣子|現在|目前|今天|昨天|已經|剛|真的|其實|後來|以前|曾經|老家|下週|目前暫時|也){0,4})(?:住在|搬到|搬去|遷到|遷去|定居(?:在)?|目前在|現在在|出差去|暫住在|以前住過|曾經住在|老家在)\s*([^\s，,。！!？?；;]{2,20})/.exec(
         text,
       );
     if (locMatch?.[1]) {
@@ -608,7 +611,7 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
     }
 
     const occMatch =
-      /(?:(?:^|我)(?:現在|目前|最近|週末|假日|其實|已經|也|還|同時|順便){0,3})(?:是做|在做|目前是|現在是|的工作是|擔任|兼職(?:做|當|擔任)?|副業(?:做|當|接)?|轉職(?:做|成|當|為)?|改做|改當|換工作(?:做|當|成)?)\s*([^，,。！!？?；;]{2,28})/.exec(
+      /(?:(?:^|我|而且|另外|還有|此外|不過|但)(?:我)?(?:現在|目前|最近|上個月|這個月|上週|這週|週末|假日|其實|已經|也|還|同時|順便){0,4})(?:是做|在做|目前是|現在是|的工作是|擔任|兼職(?:做|當|擔任)?|副業(?:做|當|接)?|轉職(?:做|成|當|為)?|改做|改當|換工作(?:做|當|成)?)\s*([^，,。！!？?；;]{2,28})/.exec(
         text,
       );
     if (occMatch?.[1]) {
