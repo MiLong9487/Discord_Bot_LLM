@@ -1,14 +1,18 @@
 export { extractMemoryCandidates, extractTopics, type ExtractionInput } from './extractor.js';
 export {
     buildFactKey,
+    buildFactKeyCandidateLookup,
     classifyLocationSubtype,
     classifyPreferenceStance,
     extractAbandonedSubjects,
+    HEALTH_CONSTRAINT_AVOID_RE,
     inferExplicitFactSlot,
     inferPreferenceDomain,
     normalizeSubjectSlug,
     parseFactKey,
     resolveSupersededMemoriesForCandidate,
+    stripPreferenceQualifiers,
+    type FactKeyLookupSpec,
     type InferredFactSlot,
     type LocationSubtype,
     type ParsedFactKey,

@@ -1196,3 +1196,465 @@ describe('v0.4 P1-5: Alias Suffix Trimming, Plural Group Pronouns & Open Group Q
         await h.cleanup();
     });
 });
+
+describe('v0.4 P1 Final Acceptance: Conservative Entity Supersede & >200-Memory Owner Scale Integrity', () => {
+    it('Prevents false supersedes on substring compounds, distinct qualifiers, health constraints, scoped tool switches, and legacy coarse keys while preserving true updates', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-acc1', 'c-1');
+        const uid = 'u-acc1';
+        const ingestText = (mid: string, text: string) => {
+            const cands = extractMemoryCandidates({
+                scope,
+                messageId: mid,
+                authorId: uid,
+                authorName: '阿誠',
+                content: text,
+            });
+            return cands.map((c) => h.runtime.memoryStore.ingestCandidate(scope, c));
+        };
+
+        // 1. Substring compound pair: 喜歡紅茶 vs 不喜歡紅茶拿鐵 MUST coexist (both directions!)
+        const blackTea = ingestText('c-1', '我超喜歡喝紅茶')[0]!.memory!;
+        const teaLatteDislike = ingestText('c-2', '我不喜歡喝紅茶拿鐵')[0]!.memory!;
+        expect(h.runtime.memoryStore.getById(blackTea.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(teaLatteDislike.id)?.status).toBe('active');
+
+        const matchaLatte = ingestText('c-3', '我超愛喝抹茶拿鐵')[0]!.memory!;
+        const plainMatchaDislike = ingestText('c-4', '我不喜歡喝純抹茶')[0]!.memory!;
+        expect(h.runtime.memoryStore.getById(matchaLatte.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(plainMatchaDislike.id)?.status).toBe('active');
+
+        // 2. Distinct taste/sweetness qualifiers: 喜歡無糖拿鐵 vs 討厭全糖拿鐵 MUST coexist!
+        const sugarFreeLatte = ingestText('c-5', '我超喜歡喝無糖拿鐵')[0]!.memory!;
+        const fullSugarLatteHate = ingestText('c-6', '我超討厭喝全糖拿鐵')[0]!.memory!;
+        expect(h.runtime.memoryStore.getById(sugarFreeLatte.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(fullSugarLatteHate.id)?.status).toBe('active');
+        const profQual = h.runtime.profiles.getForUser(scope, uid)?.summary ?? '';
+        expect(profQual).toContain('無糖拿鐵');
+        expect(profQual).toContain('全糖拿鐵');
+
+        // Same qualified subject reversal (無糖拿鐵 like -> dislike) DOES supersede cleanly!
+        const sugarFreeHate = ingestText('c-6b', '我現在討厭喝無糖拿鐵了')[0]!;
+        expect(sugarFreeHate.supersededIds).toContain(sugarFreeLatte.id);
+        expect(h.runtime.memoryStore.getById(sugarFreeLatte.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(fullSugarLatteHate.id)?.status).toBe('active');
+
+        // 3. Health constraint avoidance: 喜歡咖啡 vs 因健康因素不喝咖啡 MUST coexist (both extracted & exact same slug!)
+        const loveCoffee = ingestText('c-7', '我超喜歡喝咖啡')[0]!.memory!;
+        const healthAvoidCoffee = ingestText('c-8', '我因為健康因素現在不喝咖啡')[0]!.memory!;
+        expect(h.runtime.memoryStore.getById(loveCoffee.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(healthAvoidCoffee.id)?.status).toBe('active');
+        const directHealthAvoid = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '阿誠：醫生建議我為了健康不要喝咖啡',
+            targetScopeKey: 'guild:g-p1-acc1',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-acc1',
+            ownerUserId: uid,
+            relatedUserIds: [uid],
+            topics: ['飲料'],
+            sourceMessageIds: ['c-8b'],
+            epistemicStatus: 'confirmed',
+            factKey: `user:${uid}:avoid:drink:咖啡`,
+            importance: 0.8,
+            confidence: 0.9,
+        });
+        expect(directHealthAvoid.action).toBe('inserted');
+        expect(h.runtime.memoryStore.getById(loveCoffee.id)?.status).toBe('active');
+
+        // 4. Scoped tool switch: Python 用 VSCode vs Rust 專案改用 Neovim MUST coexist!
+        const pyVscode = ingestText('c-9', '我寫 Python 都用 VSCode')[0]!.memory!;
+        const rustNeovim = ingestText('c-10', 'I switched to Neovim for all my Rust projects this month')[0]!.memory!;
+        expect(h.runtime.memoryStore.getById(pyVscode.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(rustNeovim.id)?.status).toBe('active');
+
+        // Explicit named abandonment of an editor (Atom -> Zed, 早就不用 Atom) STILL supersedes cleanly!
+        const oldAtom = ingestText('c-11', '我以前寫程式都用 Atom')[0]!.memory!;
+        const zedSwitch = ingestText('c-12', '我現在寫程式改用 Zed 編輯器了，早就不用 Atom')[0]!;
+        expect(zedSwitch.supersededIds).toContain(oldAtom.id);
+        expect(h.runtime.memoryStore.getById(oldAtom.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(pyVscode.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(rustNeovim.id)?.status).toBe('active');
+
+        // 5. Explicit boba quit ("戒掉珍奶") STILL supersedes "全糖珍奶" without touching 紅茶/咖啡!
+        const bobaOld = ingestText('c-13', '我超愛喝全糖珍奶')[0]!.memory!;
+        const oatSwitch = ingestText('c-14', '我現在改喝燕麥拿鐵，戒掉珍奶了')[0]!;
+        expect(oatSwitch.supersededIds).toContain(bobaOld.id);
+        expect(h.runtime.memoryStore.getById(bobaOld.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(blackTea.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(loveCoffee.id)?.status).toBe('active');
+
+        // 6. Legacy coarse FactKeys MUST NOT be wiped by unrelated switch or scoped tool switch!
+        const legUid = 'u-acc1-leg';
+        const legacyBlackCoffee = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '老王：我超愛喝黑咖啡',
+            targetScopeKey: 'guild:g-p1-acc1',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-acc1',
+            ownerUserId: legUid,
+            relatedUserIds: [legUid],
+            topics: ['飲料'],
+            sourceMessageIds: ['lg-1'],
+            epistemicStatus: 'confirmed',
+            factKey: `user:${legUid}:pref:drink`,
+            profileSlot: { userId: legUid, displayName: '老王', slotKey: 'pref:drink', value: '我超愛喝黑咖啡' },
+            importance: 0.78,
+            confidence: 0.85,
+        }).memory!;
+        const legacyPyVscode = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '老王：寫 Python 都用 VSCode',
+            targetScopeKey: 'guild:g-p1-acc1',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-acc1',
+            ownerUserId: legUid,
+            relatedUserIds: [legUid],
+            topics: ['技術與工作'],
+            sourceMessageIds: ['lg-2'],
+            epistemicStatus: 'confirmed',
+            factKey: `user:${legUid}:pref:editor`,
+            profileSlot: { userId: legUid, displayName: '老王', slotKey: 'pref:editor', value: '寫 Python 都用 VSCode' },
+            importance: 0.78,
+            confidence: 0.85,
+        }).memory!;
+
+        // Unrelated drink switch ("改喝無糖綠茶，戒掉珍奶") MUST NOT wipe legacy 黑咖啡!
+        for (const c of extractMemoryCandidates({
+            scope,
+            messageId: 'lg-3',
+            authorId: legUid,
+            authorName: '老王',
+            content: '我改喝無糖綠茶，戒掉珍奶了',
+        })) {
+            h.runtime.memoryStore.ingestCandidate(scope, c);
+        }
+        // Scoped Rust Neovim switch MUST NOT wipe legacy Python VSCode!
+        for (const c of extractMemoryCandidates({
+            scope,
+            messageId: 'lg-4',
+            authorId: legUid,
+            authorName: '老王',
+            content: 'I switched to Neovim for all my Rust projects',
+        })) {
+            h.runtime.memoryStore.ingestCandidate(scope, c);
+        }
+        expect(h.runtime.memoryStore.getById(legacyBlackCoffee.id)?.status).toBe('active');
+        expect(h.runtime.memoryStore.getById(legacyPyVscode.id)?.status).toBe('active');
+
+        await h.cleanup();
+    });
+
+    it('Correctly supersedes old location, occupation, preference, legacy coarse FactKey, and blocks delayed Dreaming resurrection when the same owner has 1,000+ active memories beyond LIMIT 200', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-scale-owner', 'c-1');
+        const uid = 'u-power';
+        const name = '大雄';
+
+        // Day 1: Seed 4 old facts + 1 legacy coarse location/food on same owner (and a Day 20 update for delayed Dreaming test)
+        const seedArchived = (mid: string, content: string, createdAt: string) => {
+            h.runtime.archive.append({
+                discordMessageId: mid,
+                scope,
+                authorId: uid,
+                authorName: name,
+                role: 'user',
+                content,
+                createdAt,
+            });
+        };
+
+        seedArchived('pw-m-loc1', '我目前住在基隆市區', '2026-01-01T08:00:00.000Z');
+        const oldLoc = h.runtime.memoryStore.ingestCandidate(
+            scope,
+            extractMemoryCandidates({
+                scope,
+                messageId: 'pw-m-loc1',
+                authorId: uid,
+                authorName: name,
+                content: '我目前住在基隆市區',
+            })[0]!,
+        ).memory!;
+
+        seedArchived('pw-m-occ1', '我目前是測試工程師', '2026-01-01T09:00:00.000Z');
+        const oldOcc = h.runtime.memoryStore.ingestCandidate(
+            scope,
+            extractMemoryCandidates({
+                scope,
+                messageId: 'pw-m-occ1',
+                authorId: uid,
+                authorName: name,
+                content: '我目前是測試工程師',
+            })[0]!,
+        ).memory!;
+
+        seedArchived('pw-m-boba1', '我超愛喝全糖珍奶', '2026-01-01T10:00:00.000Z');
+        const oldBoba = h.runtime.memoryStore.ingestCandidate(
+            scope,
+            extractMemoryCandidates({
+                scope,
+                messageId: 'pw-m-boba1',
+                authorId: uid,
+                authorName: name,
+                content: '我超愛喝全糖珍奶',
+            })[0]!,
+        ).memory!;
+
+        // Legacy coarse FactKey (`user:u-power:pref:food`) placed at Day 1
+        seedArchived('pw-m-leg1', '我超愛吃牛肉麵', '2026-01-01T11:00:00.000Z');
+        const oldLegacyFood = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '大雄：我超愛吃牛肉麵',
+            targetScopeKey: 'guild:g-p1-scale-owner',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-scale-owner',
+            ownerUserId: uid,
+            relatedUserIds: [uid],
+            topics: ['美食'],
+            sourceMessageIds: ['pw-m-leg1'],
+            epistemicStatus: 'confirmed',
+            factKey: `user:${uid}:pref:food`,
+            profileSlot: { userId: uid, displayName: name, slotKey: 'pref:food', value: '我超愛吃牛肉麵' },
+            importance: 0.78,
+            confidence: 0.85,
+        }).memory!;
+
+        // Day 2: Old pet/game preference updated on Day 10 (will be pushed >900 rows behind newest, then delayed Dreaming replays Day 2!)
+        seedArchived('pw-m-game-old', '我超愛玩原神', '2026-01-02T08:00:00.000Z');
+        const oldGame = h.runtime.memoryStore.ingestCandidate(
+            scope,
+            extractMemoryCandidates({
+                scope,
+                messageId: 'pw-m-game-old',
+                authorId: uid,
+                authorName: name,
+                content: '我超愛玩原神',
+            })[0]!,
+        ).memory!;
+        seedArchived('pw-m-game-new', '早就退坑不玩原神了，最近都在玩薩爾達', '2026-01-10T08:00:00.000Z');
+        const newGame = h.runtime.memoryStore.ingestCandidate(
+            scope,
+            extractMemoryCandidates({
+                scope,
+                messageId: 'pw-m-game-new',
+                authorId: uid,
+                authorName: name,
+                content: '早就退坑不玩原神了，最近都在玩薩爾達',
+            })[0]!,
+        ).memory!;
+        expect(h.runtime.memoryStore.getById(oldGame.id)?.status).toBe('superseded');
+
+        // Stamp Day 1–10 rows with older updated_at so they sit strictly OUTSIDE newest 200!
+        h.runtime.db.sqlite
+            .prepare("UPDATE memories SET created_at = '2026-01-01T12:00:00.000Z', updated_at = '2026-01-01T12:00:00.000Z' WHERE id IN (?, ?, ?, ?, ?)")
+            .run(oldLoc.id, oldOcc.id, oldBoba.id, oldLegacyFood.id, newGame.id);
+
+        // Insert 1,000 newer distinct active memories for the SAME owner in the SAME scope!
+        const distractorIds: string[] = [];
+        h.runtime.db.transaction(() => {
+            for (let i = 1; i <= 1000; i++) {
+                const res = h.runtime.memoryStore.ingestCandidate(scope, {
+                    tier: 'semantic',
+                    category: 'preference',
+                    content: `大雄：週末喜歡參觀第${i}號博物館展覽`,
+                    targetScopeKey: 'guild:g-p1-scale-owner',
+                    targetScopeType: 'guild',
+                    guildId: 'g-p1-scale-owner',
+                    ownerUserId: uid,
+                    relatedUserIds: [uid],
+                    topics: ['日常'],
+                    sourceMessageIds: [`pw-dist-${i}`],
+                    epistemicStatus: 'confirmed',
+                    factKey: `user:${uid}:pref:general:like:博物館${i}`,
+                    importance: 0.72,
+                    confidence: 0.85,
+                });
+                if (res.memory) distractorIds.push(res.memory.id);
+            }
+        });
+        expect(distractorIds.length).toBe(1000);
+
+        // Now apply Day 400 updates AFTER 1,000 newer memories pushed all Day 1 facts outside LIMIT 200!
+        seedArchived('pw-m-loc2', '我搬到高雄左營定居了', '2026-06-01T08:00:00.000Z');
+        for (const c of extractMemoryCandidates({
+            scope,
+            messageId: 'pw-m-loc2',
+            authorId: uid,
+            authorName: name,
+            content: '我搬到高雄左營定居了',
+        })) {
+            h.runtime.memoryStore.ingestCandidate(scope, c);
+        }
+
+        seedArchived('pw-m-occ2', '我轉職成系統架構師了，不再做測試工程師', '2026-06-01T09:00:00.000Z');
+        for (const c of extractMemoryCandidates({
+            scope,
+            messageId: 'pw-m-occ2',
+            authorId: uid,
+            authorName: name,
+            content: '我轉職成系統架構師了，不再做測試工程師',
+        })) {
+            h.runtime.memoryStore.ingestCandidate(scope, c);
+        }
+
+        seedArchived('pw-m-boba2', '我已經戒掉珍奶了，改喝無糖焙茶', '2026-06-01T10:00:00.000Z');
+        for (const c of extractMemoryCandidates({
+            scope,
+            messageId: 'pw-m-boba2',
+            authorId: uid,
+            authorName: name,
+            content: '我已經戒掉珍奶了，改喝無糖焙茶',
+        })) {
+            h.runtime.memoryStore.ingestCandidate(scope, c);
+        }
+
+        seedArchived('pw-m-leg2', '我現在完全不吃牛肉麵了', '2026-06-01T11:00:00.000Z');
+        for (const c of extractMemoryCandidates({
+            scope,
+            messageId: 'pw-m-leg2',
+            authorId: uid,
+            authorName: name,
+            content: '我現在完全不吃牛肉麵了',
+        })) {
+            h.runtime.memoryStore.ingestCandidate(scope, c);
+        }
+
+        // Verify ALL 4 old Day 1 memories (>1,000 rows behind!) were cleanly superseded!
+        expect(h.runtime.memoryStore.getById(oldLoc.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(oldOcc.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(oldBoba.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(oldLegacyFood.id)?.status).toBe('superseded');
+
+        // Verify ZERO unrelated distractor memories were touched!
+        const activeDistractors = h.runtime.db.sqlite
+            .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE owner_user_id = ? AND fact_key LIKE ? AND status = 'active'")
+            .get(uid, `user:${uid}:pref:general:like:博物館%`) as { cnt: number };
+        expect(Number(activeDistractors.cnt)).toBe(1000);
+
+        // Verify Profile has ZERO stale values!
+        const profSummary = h.runtime.profiles.getForUser(scope, uid)?.summary ?? '';
+        expect(profSummary).toContain('高雄左營');
+        expect(profSummary).not.toContain('基隆');
+        expect(profSummary).toContain('系統架構師');
+        expect(profSummary).not.toContain('測試工程師');
+        expect(profSummary).not.toContain('全糖珍奶');
+        expect(profSummary).not.toContain('超愛吃牛肉麵');
+
+        // Delayed Dreaming replaying a rephrased Day 2 old game fact MUST STILL BE BLOCKED even though
+        // `newGame` sits >1,000 rows behind the newest memory!
+        const delayedResurrection = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'preference',
+            content: '大雄每天都在玩原神',
+            targetScopeKey: 'guild:g-p1-scale-owner',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-scale-owner',
+            ownerUserId: uid,
+            relatedUserIds: [uid],
+            topics: ['遊戲'],
+            sourceMessageIds: ['pw-m-game-old'],
+            sourceTimestamp: '2026-01-02T08:00:00.000Z',
+            epistemicStatus: 'confirmed',
+            factKey: `user:${uid}:pref:game:like:原神`,
+            importance: 0.78,
+            confidence: 0.85,
+        });
+        expect(delayedResurrection.action).toBe('rejected');
+        expect(delayedResurrection.reason).toBe('stale_out_of_order_source');
+
+        // Also verify legacy coarse single-value FactKeys (`user:u:location`, `user:u:occupation`)
+        // placed beyond 350 newer memories for the same owner are cleanly superseded & profile synced!
+        const legUid = 'u-power-leg';
+        const legLoc = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小華：我住在宜蘭市',
+            targetScopeKey: 'guild:g-p1-scale-owner',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-scale-owner',
+            ownerUserId: legUid,
+            relatedUserIds: [legUid],
+            topics: ['location'],
+            sourceMessageIds: ['pl-loc-1'],
+            epistemicStatus: 'confirmed',
+            factKey: `user:${legUid}:location`,
+            profileSlot: { userId: legUid, displayName: '小華', slotKey: 'location', value: '宜蘭市' },
+            importance: 0.82,
+            confidence: 0.88,
+        }).memory!;
+        const legOcc = h.runtime.memoryStore.ingestCandidate(scope, {
+            tier: 'semantic',
+            category: 'fact',
+            content: '小華：目前是前端工程師',
+            targetScopeKey: 'guild:g-p1-scale-owner',
+            targetScopeType: 'guild',
+            guildId: 'g-p1-scale-owner',
+            ownerUserId: legUid,
+            relatedUserIds: [legUid],
+            topics: ['occupation'],
+            sourceMessageIds: ['pl-occ-1'],
+            epistemicStatus: 'confirmed',
+            factKey: `user:${legUid}:occupation`,
+            profileSlot: { userId: legUid, displayName: '小華', slotKey: 'occupation', value: '前端工程師' },
+            importance: 0.82,
+            confidence: 0.88,
+        }).memory!;
+        h.runtime.db.sqlite
+            .prepare("UPDATE memories SET created_at = '2026-01-01T12:00:00.000Z', updated_at = '2026-01-01T12:00:00.000Z' WHERE id IN (?, ?)")
+            .run(legLoc.id, legOcc.id);
+        h.runtime.db.transaction(() => {
+            for (let i = 1; i <= 350; i++) {
+                h.runtime.memoryStore.ingestCandidate(scope, {
+                    tier: 'semantic',
+                    category: 'preference',
+                    content: `小華：喜歡收集第${i}號郵票`,
+                    targetScopeKey: 'guild:g-p1-scale-owner',
+                    targetScopeType: 'guild',
+                    guildId: 'g-p1-scale-owner',
+                    ownerUserId: legUid,
+                    relatedUserIds: [legUid],
+                    topics: ['日常'],
+                    sourceMessageIds: [`pl-dist-${i}`],
+                    epistemicStatus: 'confirmed',
+                    factKey: `user:${legUid}:pref:general:like:郵票${i}`,
+                    importance: 0.7,
+                    confidence: 0.85,
+                });
+            }
+        });
+        for (const c of extractMemoryCandidates({
+            scope,
+            messageId: 'pl-upd-1',
+            authorId: legUid,
+            authorName: '小華',
+            content: '我搬到台中西屯定居了；而且已經轉職成後端架構師了',
+        })) {
+            h.runtime.memoryStore.ingestCandidate(scope, c);
+        }
+        expect(h.runtime.memoryStore.getById(legLoc.id)?.status).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(legOcc.id)?.status).toBe('superseded');
+        const legProfSummary = h.runtime.profiles.getForUser(scope, legUid)?.summary ?? '';
+        expect(legProfSummary).toContain('台中西屯');
+        expect(legProfSummary).not.toContain('宜蘭市');
+        expect(legProfSummary).toContain('後端架構師');
+        expect(legProfSummary).not.toContain('前端工程師');
+
+        // Verify SQLite uses existing partial index `idx_memories_fact_key` (NO full table scan!)
+        const plan = h.runtime.db.sqlite
+            .prepare(
+                `EXPLAIN QUERY PLAN
+                 SELECT * FROM memories
+                 WHERE scope_key = ? AND fact_key >= ? AND fact_key < ? AND status = 'active'
+                 LIMIT 500`,
+            )
+            .all('guild:g-p1-scale-owner', `user:${uid}:location:`, `user:${uid}:location;`) as Array<{ detail: string }>;
+        expect(plan.some((p) => p.detail.includes('idx_memories_fact_key'))).toBe(true);
+        expect(plan.some((p) => p.detail.includes('SCAN memories'))).toBe(false);
+
+        await h.cleanup();
+    });
+});

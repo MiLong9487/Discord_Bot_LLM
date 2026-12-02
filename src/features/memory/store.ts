@@ -12,6 +12,8 @@ import {
 import type { ConversationArchive } from '../sessions/api.js';
 import { computeSourceFingerprint, hashNormalized, MemoryGate, normalizeMemoryText } from './gate.js';
 import {
+  buildFactKeyCandidateLookup,
+  extractAbandonedSubjects,
   inferExplicitFactSlot,
   parseFactKey,
   resolveSupersededMemoriesForCandidate,
@@ -202,27 +204,17 @@ export class MemoryStore {
         candidate.epistemicStatus !== 'confirmed' && candidate.epistemicStatus !== 'explicit';
 
       if (candidate.factKey) {
-        const activeRows = (
-          candidate.ownerUserId
-            ? this.db.sqlite
-                .prepare(
-                  `SELECT * FROM memories
-                   WHERE scope_key = ? AND owner_user_id = ? AND status = 'active'
-                   ORDER BY updated_at DESC
-                   LIMIT 200`,
-                )
-                .all(candidate.targetScopeKey, candidate.ownerUserId)
-            : this.db.sqlite
-                .prepare(
-                  `SELECT * FROM memories
-                   WHERE scope_key = ? AND owner_user_id IS NULL AND status = 'active'
-                   ORDER BY updated_at DESC
-                   LIMIT 200`,
-                )
-                .all(candidate.targetScopeKey)
-        ) as Array<Record<string, unknown>>;
-
-        const activeMemories = activeRows.map(mapMemoryRow);
+        const incomingTsMs = this.resolveSourceTimestampMs(
+          candidate.sourceMessageIds,
+          candidate.sourceTimestamp,
+        );
+        const activeMemories = this.findActiveFactKeyCandidates(
+          candidate.targetScopeKey,
+          candidate.ownerUserId ?? null,
+          candidate.factKey,
+          content,
+          incomingTsMs !== null,
+        );
         const resolution = resolveSupersededMemoriesForCandidate(candidate, activeMemories);
         if (resolution.blockOverwriteReason) {
           return { action: 'rejected', reason: resolution.blockOverwriteReason } as IngestResult;
@@ -230,10 +222,6 @@ export class MemoryStore {
 
         // 3b. Out-of-order source-timestamp guard: delayed Dreaming processing an older message
         //     MUST NEVER overwrite or resurrect a fact contradicted by a strictly newer active memory!
-        const incomingTsMs = this.resolveSourceTimestampMs(
-          candidate.sourceMessageIds,
-          candidate.sourceTimestamp,
-        );
         if (incomingTsMs !== null) {
           const supersededSet = new Set(resolution.supersededIds);
           let syntheticIncoming: MemoryRecord | null = null;
@@ -1124,6 +1112,74 @@ export class MemoryStore {
     const olderTs = this.resolveMemoryTimestampMs(older);
     const newerTs = this.resolveMemoryTimestampMs(newer);
     return olderTs !== null && newerTs !== null && olderTs < newerTs;
+  }
+
+  /**
+   * Fetches active contradiction/supersede candidates for `(scopeKey, ownerUserId, factKey)` using
+   * the existing partial B-tree index `idx_memories_fact_key (scope_key, fact_key) WHERE status = 'active'`.
+   * - Exact keys (current key, legacy coarse key, cross-polarity & abandoned exact keys) have ZERO row cutoff.
+   * - Family prefix ranges (`fact_key >= start AND fact_key < end`) scan ONLY that user's single family
+   *   (bounded at LIMIT 500 per range), avoiding both the global LIMIT 200 cliff and full-table scans.
+   */
+  private findActiveFactKeyCandidates(
+    scopeKey: string,
+    ownerUserId: string | null,
+    factKey: string,
+    content: string,
+    hasIncomingTimestamp: boolean,
+  ): MemoryRecord[] {
+    const spec = buildFactKeyCandidateLookup(factKey, content);
+    const byId = new Map<string, MemoryRecord>();
+
+    const collectRows = (rows: Array<Record<string, unknown>>): void => {
+      for (const row of rows) {
+        const mem = mapMemoryRow(row);
+        if ((mem.ownerUserId ?? null) !== ownerUserId) continue;
+        byId.set(mem.id, mem);
+      }
+    };
+
+    // 1. Exact fact_key seeks via `idx_memories_fact_key` (no cutoff even at 10,000+ rows/owner!)
+    if (spec.exactKeys.length > 0) {
+      const ph = spec.exactKeys.map(() => '?').join(',');
+      const exactRows = this.db.sqlite
+        .prepare(
+          `SELECT * FROM memories
+           WHERE scope_key = ? AND fact_key IN (${ph}) AND status = 'active'`,
+        )
+        .all(scopeKey, ...spec.exactKeys) as Array<Record<string, unknown>>;
+      collectRows(exactRows);
+    }
+
+    // 2. Bounded single-family prefix range scans via `idx_memories_fact_key`
+    //    For multi-value `pref:<domain>`, skip unnecessary prefix scans on pure additive inserts
+    //    that have no abandoned subjects, no legacy coarse key, no CJK contraction target, and no timestamp.
+    const parsed = parseFactKey(factKey);
+    const isPrefFamily = Boolean(parsed?.family.startsWith('pref:'));
+    const hasCjkContractionSlug =
+      Boolean(parsed?.subjectSlug) &&
+      /^[\u4e00-\u9fff]+$/.test(parsed!.subjectSlug!) &&
+      (Array.from(parsed!.subjectSlug!).length === 2 || Array.from(parsed!.subjectSlug!).length === 4);
+    const shouldScanPrefRanges =
+      !isPrefFamily ||
+      Boolean(parsed?.isLegacyCoarse) ||
+      hasIncomingTimestamp ||
+      hasCjkContractionSlug ||
+      extractAbandonedSubjects(content).length > 0;
+
+    if (shouldScanPrefRanges && spec.prefixRanges.length > 0) {
+      const rangeStmt = this.db.sqlite.prepare(
+        `SELECT * FROM memories
+         WHERE scope_key = ? AND fact_key >= ? AND fact_key < ? AND status = 'active'
+         LIMIT 500`,
+      );
+      for (const range of spec.prefixRanges) {
+        const rows = rangeStmt.all(scopeKey, range.start, range.end) as Array<Record<string, unknown>>;
+        collectRows(rows);
+      }
+    }
+
+    return [...byId.values()];
   }
 
   private resolveSourceTimestampMs(

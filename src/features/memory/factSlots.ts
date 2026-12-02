@@ -1,4 +1,3 @@
-import { buildCjkBigramTokens } from '../../shared/db/cjkBigram.js';
 import type { MemoryCandidate, MemoryRecord } from './types.js';
 
 export type PreferenceStance = 'like' | 'dislike' | 'avoid' | 'temp_avoid' | 'allergy';
@@ -49,6 +48,12 @@ export const ALLERGY_RE =
 export const AVOID_RE =
     /(?:完全不吃|完全不喝|不敢吃|不敢喝|不吃|不喝|忌口|吃素|全素|蛋奶素|戒掉|戒酒|戒咖啡|戒糖|退坑|不再(?:吃|喝|玩|用)|早就不(?:吃|喝|玩|用)|沒在(?:吃|喝|玩|用)|don'?t\s+(?:eat|drink|play|use)|stopped\s+(?:eating|drinking|playing|using)|quit\s+|avoid\s+)/i;
 
+export const HEALTH_CONSTRAINT_AVOID_RE =
+    /(?:因(?:為)?健康(?:因素|考量|原因|問題)?|為了健康|健康(?:因素|考量|原因)|醫生(?:說|建議|交代|叫我)|醫師(?:說|建議|交代)|遵醫囑|胃(?:不好|痛|食道逆流|潰瘍)|腸胃(?:不好|不適|敏感)|身體(?:狀況|原因|不允許)|血壓|血糖|失眠|睡不著|體質(?:關係|因素|不適合)|懷孕|哺乳|吃藥|\bfor\s+health\s+reasons?\b|\bhealth\s+reasons?\b|\bdoctor(?:'s)?\s+(?:advice|orders?|said|told)\b|\bmedical\s+reasons?\b)/i;
+
+const EXPLICIT_PREF_REVERSAL_RE =
+    /(?:現在(?:已經)?(?:不喜歡|討厭|不再愛|不愛)|改為討厭|已經不喜歡|再也不喜歡|no\s+longer\s+like|stopped\s+liking)/i;
+
 export const DISLIKE_RE =
     /(?:最討厭|超討厭|很討厭|討厭|不喜歡|不愛吃|不愛喝|不愛玩|受不了|反感|\bhate\b|\bdislike\b|can'?t\s+stand|don'?t\s+like)/i;
 
@@ -67,10 +72,13 @@ const MUSIC_KW = /(?:音樂|歌|樂團|爵士|搖滾|古典|吉他|鋼琴|聽歌
 const MEDIA_KW = /(?:電影|動畫|原創番|新番|漫畫|追劇|日劇|美劇|小說|anime|movie|manga|drama)/i;
 
 const SLUG_STRIP_RE =
-    /^(?:我(?:現在|最近|目前|平常|其實|也|都|超|最|很|完全|已經|改|不再|不)?|其實|現在|最近|目前|平常|非常|超級|特別|完全|根本|一直|偶爾|喜歡|愛吃|愛喝|愛玩|改喝|改吃|改用|改玩|不吃|不喝|不敢吃|討厭吃|討厭喝|討厭|不喜歡|偏好|戒掉|退坑不玩|退坑|不再玩|不再喝|不再吃|不再用|對|的|了|喝|吃|玩|用|做|去|去吃|去喝|去玩|I\s+(?:now\s+)?(?:really\s+)?(?:like|love|prefer|hate|dislike|switched\s+to|don'?t\s+(?:like|eat|drink))\s*)+/i;
+    /^(?:我(?:現在|最近|目前|平常|以前|其實|也|都|超|最|很|完全|已經|改|不再|不)?|其實|現在|最近|目前|平常|以前|每天(?:下午)?|非常|超級|特別|完全|根本|一直|偶爾|喜歡|愛吃|愛喝|愛玩|必喝|必吃|必點|改喝|改吃|改用|改玩|不吃|不喝|不敢吃|討厭吃|討厭喝|討厭|不喜歡|偏好|戒掉|退坑不玩|退坑|不再玩|不再喝|不再吃|不再用|寫程式(?:都|主要)?用|都在玩|都玩|都用|都喝|都吃|對|的|了|喝|吃|玩|用|做|去|去吃|去喝|去玩|I\s+(?:now\s+)?(?:really\s+)?(?:like|love|prefer|hate|dislike|switched\s+to|don'?t\s+(?:like|eat|drink))\s*)+/i;
 
 const SLUG_TAIL_RE =
-    /(?:了|啦|喔|哦|啊|呢|吧|嘛|的|而已|就好|也可以|等等|之類的|不能碰|不能吃|嚴重過敏|會過敏|過敏|太難吃|超好吃|越濃越好|醒不來|很愛|超愛|也很愛|都愛|為主|當寵物)+$/i;
+    /(?:了|啦|喔|哦|啊|呢|吧|嘛|的|而已|就好|也可以|等等|之類的|寫程式|編輯器|不能碰|不能吃|嚴重過敏|會過敏|過敏|太難吃|超好吃|越濃越好|醒不來|很愛|超愛|也很愛|都愛|為主|當寵物)+$/i;
+
+const QUALIFIER_PREFIX_RE =
+    /^(?:全糖|微糖|無糖|少糖|半糖|去糖|正常糖|熱的?|溫的?|冰的?|去冰|少冰|微冰|常溫|淺焙|中焙|深焙|重焙|濃郁|清淡|不辣|微辣|小辣|中辣|大辣|麻辣|辣味|純|原味)/i;
 
 export function inferPreferenceDomain(text: string): PreferenceDomain {
     if (EDITOR_KW.test(text)) return 'editor';
@@ -106,8 +114,11 @@ export function normalizeSubjectSlug(rawText: string): string {
     const firstClause = text.split(/[，,。！？!?;；\n]/)[0] ?? text;
     text = firstClause.trim();
 
-    // Strip leading speaker prefix ("小林：...")
-    text = text.replace(/^[^\s:：]{1,20}[:：]\s*/, '');
+    // Strip leading speaker prefix ("小林：...") and Discord @mentions ("@小光 ", "<@12345> ")
+    text = text
+        .replace(/^[^\s:：]{1,20}[:：]\s*/, '')
+        .replace(/^(?:<@!?\d+>|@[^\s，,。！!？?；;]{1,24})\s*/g, '')
+        .trim();
     // Strip common leading filler/verb phrases iteratively
     for (let i = 0; i < 3; i++) {
         const next = text.replace(SLUG_STRIP_RE, '').trim();
@@ -116,9 +127,10 @@ export function normalizeSubjectSlug(rawText: string): string {
     }
     text = text.replace(SLUG_TAIL_RE, '').trim();
 
-    // Remove common modifier words that shouldn't split identical items (e.g. "無糖", "全糖", "熱", "冰", "一隻")
+    // Strip only non-semantic counters & temporal prefixes; PRESERVE meaningful taste/sweetness/temperature/roast
+    // qualifiers (e.g. "無糖拿鐵" vs "全糖拿鐵") so distinct qualified variants never collide!
     const compacted = text
-        .replace(/^(?:一隻|兩隻|一台|一個|一種|一杯|一碗|全糖|微糖|無糖|少糖|半糖|熱的?|冰的?|濃郁|清淡|早上|晚上|週末|每週[一二三四五六日天]|平日|假日)\s*/g, '')
+        .replace(/^(?:一隻|兩隻|一台|一個|一種|一杯|一碗|早上|晚上|週末|每週[一二三四五六日天]|平日|假日)\s*/g, '')
         .replace(/\s+/g, '_')
         .replace(/[^\p{L}\p{N}_-]/gu, '')
         .toLowerCase();
@@ -427,44 +439,224 @@ export function inferExplicitFactSlot(ownerUserId: string, body: string): Inferr
 }
 
 const PURE_CJK_RE = /^[\u4e00-\u9fff]+$/;
+const PURE_ASCII_WORD_RE = /^[a-z0-9_-]{2,}$/i;
+
+function escapeRegexLiteral(text: string): string {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 /**
- * General Chinese compound-word abbreviation check on normalized subject slugs
- * (e.g. "珍奶" <-> "珍珠奶茶", "手遊" <-> "手機遊戲", "筆電" <-> "筆記型電腦"):
- * matches strictly when a 2-char CJK slug shares the head character and contains the
- * second character in order inside a 3–6 char CJK compound slug.
+ * Strips leading taste/sweetness/temperature/roast/spice qualifiers from a normalized subject slug
+ * ONLY for comparing unqualified explicit abandonment (e.g. "戒掉珍奶" -> matches "全糖珍奶")
+ * while keeping distinct qualified preferences (e.g. "無糖拿鐵" vs "全糖拿鐵") strictly separate!
  */
-function isCjkSlugAbbreviation(a: string, b: string): boolean {
+export function stripPreferenceQualifiers(rawSlug: string): { base: string; qualifiers: string[] } {
+    let cur = rawSlug.trim().toLowerCase();
+    const qualifiers: string[] = [];
+    for (let i = 0; i < 3; i++) {
+        const m = QUALIFIER_PREFIX_RE.exec(cur);
+        if (!m) break;
+        const remainder = cur.slice(m[0].length).replace(/^[_-]+/, '');
+        if (Array.from(remainder).length < 2) break;
+        qualifiers.push(m[0]);
+        cur = remainder;
+    }
+    return { base: cur, qualifiers };
+}
+
+/**
+ * Strict Chinese 4-char A-B-C-D <-> 2-char A-C skipped-character contraction check
+ * (e.g. "珍奶" <-> "珍珠奶茶", "手遊" <-> "手機遊戲").
+ * Deliberately REJECTS contiguous compound extensions where the 2-char word is a prefix
+ * (e.g. "紅茶" vs "紅茶拿鐵", "抹茶" vs "抹茶拿鐵", "芋頭" vs "芋頭火鍋") so compound
+ * dishes/drinks NEVER falsely supersede their base ingredient!
+ */
+function isStrictCjkContraction(a: string, b: string): boolean {
     if (!PURE_CJK_RE.test(a) || !PURE_CJK_RE.test(b)) return false;
     const charsA = Array.from(a);
     const charsB = Array.from(b);
     const [shortC, longC] = charsA.length <= charsB.length ? [charsA, charsB] : [charsB, charsA];
-    if (shortC.length !== 2 || longC.length < 3 || longC.length > 6) return false;
-    return shortC[0] === longC[0] && longC.indexOf(shortC[1]!, 1) !== -1;
+    if (shortC.length !== 2 || longC.length !== 4) return false;
+    // Reject contiguous prefix ("紅茶" vs "紅茶拿鐵"): second char must sit at index 2 (A-B-C-D -> A-C)!
+    if (shortC[0] === longC[0] && shortC[1] === longC[1]) return false;
+    return shortC[0] === longC[0] && shortC[1] === longC[2];
 }
 
-function subjectsMatch(a: string | undefined, b: string | undefined, contentB: string): boolean {
-    if (!a) return false;
-    const normA = a.toLowerCase();
-    if (b) {
-        const normB = b.toLowerCase();
-        if (normA === normB) return true;
-        if (Array.from(normA).length >= 2 && Array.from(normB).length >= 2) {
-            if (normA.includes(normB) || normB.includes(normA)) return true;
-            if (isCjkSlugAbbreviation(normA, normB)) return true;
-        }
+/**
+ * Conservative entity-identity check for cross-polarity preference updates (`like` <-> `dislike`/`avoid`).
+ * Unlike retrieval similarity, invalidation NEVER uses loose substring matching or bigram overlap:
+ * - "紅茶" vs "紅茶拿鐵" -> FALSE (distinct entities!)
+ * - "無糖拿鐵" vs "全糖拿鐵" -> FALSE (distinct qualifiers!)
+ * - "拿鐵" vs "全糖拿鐵" -> FALSE (qualified dislike does not invalidate general like!)
+ * - "無糖拿鐵" vs "無糖拿鐵" -> TRUE
+ * - "珍奶" vs "珍珠奶茶" -> TRUE (strict A-C contraction)
+ */
+function subjectsEqualForCrossPolarity(
+    newSlug: string | undefined,
+    oldSlug: string | undefined,
+    oldContent: string,
+    isOldLegacyCoarse: boolean,
+): boolean {
+    if (!newSlug) return false;
+    const effectiveOldSlug = isOldLegacyCoarse ? normalizeSubjectSlug(oldContent) : oldSlug;
+    if (!effectiveOldSlug) return false;
+
+    const normNew = newSlug.toLowerCase();
+    const normOld = effectiveOldSlug.toLowerCase();
+    if (normNew === normOld) return true;
+    return isStrictCjkContraction(normNew, normOld);
+}
+
+/**
+ * Conservative entity matcher for explicitly abandoned subjects (`戒掉 X`, `退坑 X`, `早就不用 X`).
+ * - Qualified abandonment (`戒掉全糖拿鐵`) requires matching qualifiers + exact base slug.
+ * - Unqualified abandonment (`戒掉珍奶`, `不用 Atom`) matches exact base slug across qualifier variants
+ *   (`全糖珍奶`), strict A-C CJK contractions (`全糖珍珠奶茶`), or standalone ASCII whole-word tokens
+ *   (`Atom` inside `以前寫程式都用 Atom`), while STILL rejecting compound extensions (`紅茶` vs `紅茶拿鐵`).
+ */
+function abandonedSubjectMatchesMemory(
+    abandonedRaw: string,
+    oldSlug: string | undefined,
+    oldContent: string,
+    isOldLegacyCoarse: boolean,
+): boolean {
+    if (!abandonedRaw) return false;
+    const ab = stripPreferenceQualifiers(abandonedRaw);
+    if (Array.from(ab.base).length < 2) return false;
+
+    const effectiveOldSlug = isOldLegacyCoarse
+        ? normalizeSubjectSlug(oldContent)
+        : (oldSlug ?? normalizeSubjectSlug(oldContent));
+    const oldNorm = stripPreferenceQualifiers(effectiveOldSlug);
+
+    if (ab.qualifiers.length > 0) {
+        if (ab.qualifiers.join('|') !== oldNorm.qualifiers.join('|')) return false;
+        return ab.base === oldNorm.base || isStrictCjkContraction(ab.base, oldNorm.base);
     }
-    if (Array.from(normA).length >= 2 && contentB.toLowerCase().includes(normA)) {
+
+    // Unqualified explicit abandonment (e.g. "戒掉珍奶" supersedes "全糖珍奶" / "全糖珍珠奶茶";
+    // "不喝咖啡了" supersedes head-final subtype "拿鐵咖啡", while NEVER matching modifier prefixes
+    // like "紅茶" vs "紅茶拿鐵" since Chinese compounds are head-final!)
+    if (ab.base === oldNorm.base) return true;
+    if (isStrictCjkContraction(ab.base, oldNorm.base)) return true;
+    if (
+        PURE_CJK_RE.test(ab.base) &&
+        PURE_CJK_RE.test(oldNorm.base) &&
+        Array.from(ab.base).length >= 2 &&
+        Array.from(oldNorm.base).length > Array.from(ab.base).length &&
+        oldNorm.base.endsWith(ab.base)
+    ) {
         return true;
     }
-    // Check CJK bigram overlap on subject vs existing content (handles e.g. "珍珠奶茶" vs "珍奶" or "豚骨拉麵" vs "拉麵")
-    const aBigrams = buildCjkBigramTokens(normA).filter((t) => Array.from(t).length >= 2);
-    if (aBigrams.length >= 1) {
-        const bLower = contentB.toLowerCase();
-        const hits = aBigrams.filter((bg) => bLower.includes(bg)).length;
-        if (hits >= 1 && hits / aBigrams.length >= 0.5) return true;
+
+    // Standalone ASCII whole-word match for Latin tools/games/brands (e.g. "atom", "sublime", "vscode")
+    if (PURE_ASCII_WORD_RE.test(ab.base)) {
+        const wordRe = new RegExp(`(?<![a-z0-9_])${escapeRegexLiteral(ab.base)}(?![a-z0-9_])`, 'i');
+        if (wordRe.test(effectiveOldSlug) || wordRe.test(oldContent)) {
+            return true;
+        }
     }
+
     return false;
+}
+
+export interface FactKeyLookupSpec {
+    /** Exact `fact_key` values to seek via `idx_memories_fact_key` with ZERO row cutoff. */
+    exactKeys: string[];
+    /** Bounded lexicographical prefix ranges (`fact_key >= start AND fact_key < end`) for the same family. */
+    prefixRanges: Array<{ start: string; end: string }>;
+}
+
+function makeColonPrefixRange(prefixWithColon: string): { start: string; end: string } {
+    // ':' is ASCII 58; ';' is ASCII 59 — exact closed-open range for SQLite B-tree index seeks!
+    return {
+        start: prefixWithColon,
+        end: `${prefixWithColon.slice(0, -1)};`,
+    };
+}
+
+/**
+ * Builds bounded SQLite `idx_memories_fact_key` lookup predicates for a candidate's `factKey` so
+ * contradiction resolution & out-of-order checks scale cleanly past 1,000+ memories per owner
+ * WITHOUT full-table scans, WITHOUT new migrations, and WITHOUT naive global `LIMIT` inflation.
+ */
+export function buildFactKeyCandidateLookup(
+    factKey: string,
+    content?: string,
+): FactKeyLookupSpec {
+    const exact = new Set<string>([factKey]);
+    const prefixes = new Map<string, { start: string; end: string }>();
+    const addPrefix = (p: string): void => {
+        if (!prefixes.has(p)) prefixes.set(p, makeColonPrefixRange(p));
+    };
+
+    const parsed = parseFactKey(factKey);
+    if (!parsed) {
+        return { exactKeys: [...exact], prefixRanges: [] };
+    }
+
+    const u = `user:${parsed.userId}`;
+    switch (parsed.family) {
+        case 'location':
+            exact.add(`${u}:location`);
+            exact.add(`${u}:location:current`);
+            exact.add(`${u}:location:temp`);
+            addPrefix(`${u}:location:`);
+            break;
+        case 'occupation':
+            exact.add(`${u}:occupation`);
+            exact.add(`${u}:occupation:primary`);
+            addPrefix(`${u}:occupation:`);
+            break;
+        case 'birthday':
+            exact.add(`${u}:birthday`);
+            addPrefix(`${u}:birthday:`);
+            break;
+        case 'nickname':
+            exact.add(`${u}:nickname`);
+            addPrefix(`${u}:nickname:`);
+            break;
+        case 'pet':
+            exact.add(`${u}:pet`);
+            break;
+        case 'allergy':
+            exact.add(`${u}:allergy`);
+            break;
+        default: {
+            if (parsed.family.startsWith('pref:')) {
+                const d = parsed.domain ?? 'general';
+                // Legacy coarse key in same domain
+                exact.add(`${u}:pref:${d}`);
+                // Exact cross-polarity keys for same subject slug
+                if (parsed.subjectSlug) {
+                    exact.add(`${u}:pref:${d}:like:${parsed.subjectSlug}`);
+                    exact.add(`${u}:pref:${d}:dislike:${parsed.subjectSlug}`);
+                    exact.add(`${u}:avoid:${d}:${parsed.subjectSlug}`);
+                    exact.add(`${u}:temp_avoid:${d}:${parsed.subjectSlug}`);
+                    exact.add(`${u}:pref:${d}:${parsed.subjectSlug}`);
+                }
+                // Exact keys for any explicitly abandoned subject(s)
+                if (content) {
+                    for (const ab of extractAbandonedSubjects(content)) {
+                        exact.add(`${u}:pref:${d}:like:${ab}`);
+                        exact.add(`${u}:pref:${d}:dislike:${ab}`);
+                        exact.add(`${u}:avoid:${d}:${ab}`);
+                    }
+                }
+                // Single-user, single-domain family prefix ranges (catches qualified variants like
+                // `全糖珍奶`, A-C contractions like `珍珠奶茶`, and newer abandoned-subject updates)
+                addPrefix(`${u}:pref:${d}:`);
+                addPrefix(`${u}:avoid:${d}:`);
+                addPrefix(`${u}:temp_avoid:${d}:`);
+            }
+            break;
+        }
+    }
+
+    return {
+        exactKeys: [...exact],
+        prefixRanges: [...prefixes.values()],
+    };
 }
 
 /**
@@ -521,8 +713,12 @@ export function resolveSupersededMemoriesForCandidate(
 
     const superseded = new Set<string>();
     const abandonedSubjects = extractAbandonedSubjects(candidate.content);
-    const hasSwitchCue = SWITCH_REPLACEMENT_RE.test(candidate.content);
     const hasOccTransition = OCCUPATION_TRANSITION_RE.test(candidate.content);
+    const isHealthAvoidanceWithoutReversal =
+        parsedNew.stance === 'avoid' &&
+        HEALTH_CONSTRAINT_AVOID_RE.test(candidate.content) &&
+        !EXPLICIT_PREF_REVERSAL_RE.test(candidate.content) &&
+        !/(?:戒掉|戒了|退坑|討厭|不喜歡)/.test(candidate.content);
 
     // Rule 1: Birthday stability guard — confirmed birthday cannot be overwritten by ambiguous / low-confidence candidate
     if (parsedNew.family === 'birthday') {
@@ -579,8 +775,14 @@ export function resolveSupersededMemoriesForCandidate(
                 superseded.add(old.id);
                 continue;
             }
-            // Explicit abandoned role named (e.g. "不再做前端") supersedes any occupation mentioning it
-            if (abandonedSubjects.some((ab) => subjectsMatch(ab, pOld.subjectSlug, old.content))) {
+            // Explicit abandoned role named (e.g. "不再做前端") supersedes any occupation mentioning that role
+            if (
+                abandonedSubjects.some(
+                    (ab) =>
+                        abandonedSubjectMatchesMemory(ab, pOld.subjectSlug, old.content, pOld.isLegacyCoarse) ||
+                        old.content.toLowerCase().includes(ab.toLowerCase()),
+                )
+            ) {
                 superseded.add(old.id);
                 continue;
             }
@@ -610,9 +812,12 @@ export function resolveSupersededMemoriesForCandidate(
         return { supersededIds: [...superseded] };
     }
 
-    // Rule 6: Preferences & Avoidances (`pref:<domain>`) — multi-value coexistence + cross-polarity & abandoned-subject supersede
+    // Rule 6: Preferences & Avoidances (`pref:<domain>`) — conservative multi-value coexistence:
+    //   - NEVER use loose substring or bigram overlap (e.g. "紅茶" vs "紅茶拿鐵" coexist!).
+    //   - NEVER collapse distinct qualifiers (e.g. "無糖拿鐵" vs "全糖拿鐵" coexist!).
+    //   - NEVER let health/medical avoidance wipe a `like` preference (e.g. "喜歡咖啡" + "因健康因素不喝咖啡" coexist!).
+    //   - NEVER perform blanket editor or legacy coarse FactKey overwrites without verifiable subject evidence!
     if (parsedNew.family.startsWith('pref:')) {
-        const domain = parsedNew.domain ?? 'general';
         for (const old of sameOwnerActive) {
             const pOld = parseFactKey(old.factKey);
             if (!pOld || pOld.family !== parsedNew.family) continue;
@@ -625,48 +830,52 @@ export function resolveSupersededMemoriesForCandidate(
                 continue;
             }
 
-            // 6b. Cross-polarity same-subject update (e.g. like:珍奶 <-> avoid:珍奶 / dislike:珍奶)
+            const oldIsHealthAvoidance =
+                pOld.stance === 'avoid' &&
+                HEALTH_CONSTRAINT_AVOID_RE.test(old.content) &&
+                !EXPLICIT_PREF_REVERSAL_RE.test(old.content);
+
+            // 6b. Strict cross-polarity same-entity update (e.g. like:無糖拿鐵 <-> dislike:無糖拿鐵,
+            //     or legacy `pref:food` "超愛吃牛肉麵" <-> avoid:牛肉麵).
+            //     Preserves health-constrained coexistence in both directions!
             if (
                 parsedNew.subjectSlug &&
-                subjectsMatch(parsedNew.subjectSlug, pOld.subjectSlug, old.content)
+                subjectsEqualForCrossPolarity(
+                    parsedNew.subjectSlug,
+                    pOld.subjectSlug,
+                    old.content,
+                    pOld.isLegacyCoarse,
+                )
             ) {
-                if (
-                    parsedNew.stance &&
-                    pOld.stance &&
-                    parsedNew.stance !== pOld.stance
-                ) {
+                if (isHealthAvoidanceWithoutReversal && (pOld.stance === 'like' || pOld.isLegacyCoarse)) {
+                    continue;
+                }
+                if (oldIsHealthAvoidance && parsedNew.stance === 'like') {
+                    continue;
+                }
+                if (parsedNew.stance && pOld.stance && parsedNew.stance !== pOld.stance) {
                     superseded.add(old.id);
                     continue;
                 }
-                // Legacy coarse key mentioning the exact same subject
+                // Legacy coarse key targeting the exact same normalized entity
                 if (pOld.isLegacyCoarse) {
-                    superseded.add(old.id);
-                    continue;
+                    const oldLooksNegative = DISLIKE_RE.test(old.content) || AVOID_RE.test(old.content);
+                    const newIsPositive = parsedNew.stance === 'like';
+                    if (oldLooksNegative !== !newIsPositive) {
+                        superseded.add(old.id);
+                        continue;
+                    }
                 }
             }
 
-            // 6c. Explicitly abandoned subject named in update sentence (e.g. "改喝燕麥拿鐵，戒掉珍奶" -> supersedes old 珍奶!)
+            // 6c. Explicitly abandoned entity named in update sentence (e.g. "改喝燕麥拿鐵，戒掉珍奶",
+            //     "改用 Zed，早就不用 Atom", "退坑不玩原神") — strictly verified entity identity!
             if (
+                !isHealthAvoidanceWithoutReversal &&
                 abandonedSubjects.length > 0 &&
-                abandonedSubjects.some((ab) => subjectsMatch(ab, pOld.subjectSlug, old.content))
-            ) {
-                superseded.add(old.id);
-                continue;
-            }
-
-            // 6d. Explicit switch cue on exclusive-like tool/drink/game/legacy coarse slot:
-            //     - Legacy coarse `pref:<domain>` with explicit switch cue (e.g. "改用 Neovim" replaces legacy "用 VSCode";
-            //       "改喝燕麥拿鐵" replaces legacy "愛喝珍奶") ONLY if old is not an unrelated dislike/avoid!
-            if (hasSwitchCue && pOld.isLegacyCoarse && !DISLIKE_RE.test(old.content) && !AVOID_RE.test(old.content)) {
-                superseded.add(old.id);
-                continue;
-            }
-            //     - Primary editor switch ("switched to Neovim for all projects" / "改用 Zed") replaces old `pref:editor:like:*`
-            if (
-                domain === 'editor' &&
-                hasSwitchCue &&
-                parsedNew.stance === 'like' &&
-                pOld.stance === 'like'
+                abandonedSubjects.some((ab) =>
+                    abandonedSubjectMatchesMemory(ab, pOld.subjectSlug, old.content, pOld.isLegacyCoarse),
+                )
             ) {
                 superseded.add(old.id);
                 continue;
