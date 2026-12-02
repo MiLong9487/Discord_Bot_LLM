@@ -494,11 +494,19 @@ export function extractMemoryCandidates(input: ExtractionInput): MemoryCandidate
     const effectiveTopics = clauseTopics.length > 0 ? clauseTopics : fullTopics;
     let clauseEmittedSemantic = false;
 
-    // 2. Nickname / Self-introduction
-    const nameMatch = /(?:我叫|叫我|大家可以叫我|老朋友都叫我|我的綽號是|暱稱是)\s*([^\s，,。！!？?；;]{1,16})/.exec(text);
+    // 2. Nickname / Self-introduction (trim trailing conversational particles & quotes cleanly)
+    const nameMatch =
+      /(?:我(?:也)?叫|叫我|大家可以叫我|老朋友都叫我|我的綽號是|暱稱是)\s*([^\s，,。！!？?；;]{1,18})/.exec(text);
     if (nameMatch?.[1]) {
-      const nick = nameMatch[1].trim();
-      if (nick.length >= 1 && !/^(?:什麼|誰|哪|怎|嗎)/.test(nick)) {
+      let nick = nameMatch[1].trim();
+      for (let i = 0; i < 2; i++) {
+        nick = nick
+          .replace(/^[「『"'(（【]+|[」』"')）】]+$/g, '')
+          .replace(/(?:也可以|就可以|也行|就行|就好|即可|吧|喔|哦|啊|啦|呢)+$/g, '')
+          .replace(/^[「『"'(（【]+|[」』"')）】]+$/g, '')
+          .trim();
+      }
+      if (nick.length >= 1 && nick.length <= 12 && !/^(?:什麼|誰|哪|怎|嗎|去|幫|買|吃|喝|看|玩)/.test(nick)) {
         pushCandidate({
           tier: 'semantic',
           category: 'fact',

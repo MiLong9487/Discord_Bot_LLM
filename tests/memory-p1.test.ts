@@ -1060,3 +1060,139 @@ describe('v0.4 P1-4: Dreaming Out-of-Order Timestamp Guard, Contradiction Update
         await h.cleanup();
     });
 });
+
+describe('v0.4 P1-5: Alias Suffix Trimming, Plural Group Pronouns & Open Group Queries', () => {
+    it('Trims trailing conversational particles from extracted nicknames and preserves ambiguous shared aliases without merging', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-5a', 'c-1');
+
+        const cases = [
+            { uid: 'u-lin', name: '小林', msg: '嗨大家好，叫我林哥也可以，我目前住在高雄', expectNick: '林哥' },
+            { uid: 'u-zoe', name: 'Zoe', msg: '叫我柔伊就好，我喜歡聽爵士樂', expectNick: '柔伊' },
+            { uid: 'u-w1', name: '王建宏', msg: '大家都叫我小王喔', expectNick: '小王' },
+            { uid: 'u-w2', name: '王俊傑', msg: '哈囉我也叫小王啦', expectNick: '小王' },
+        ];
+
+        for (let i = 0; i < cases.length; i++) {
+            const c = cases[i]!;
+            const cands = extractMemoryCandidates({
+                scope,
+                messageId: `alias-${i}`,
+                authorId: c.uid,
+                authorName: c.name,
+                content: c.msg,
+            });
+            for (const cand of cands) {
+                h.runtime.memoryStore.ingestCandidate(scope, cand);
+            }
+            const prof = h.runtime.profiles.getForUser(scope, c.uid)!;
+            expect(prof.aliases).toContain(c.expectNick);
+            expect(prof.aliases.some((a) => /也可以|就好|喔|啦/.test(a))).toBe(false);
+        }
+
+        // Unambiguous trimmed alias resolves cleanly to u-lin and retrieves u-lin's city!
+        const recalled = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '林哥現在住在哪個城市？',
+            askerUserIds: ['u-zoe'],
+            useDeltaLedger: false,
+        });
+        expect(recalled.length).toBeGreaterThan(0);
+        expect(recalled[0]!.memory.ownerUserId).toBe('u-lin');
+        expect(recalled[0]!.memory.content).toContain('高雄');
+
+        // Shared alias "小王" remains strictly ambiguous (NEVER merged or arbitrarily picked!)
+        const ambRes = resolveQueryTargetUsers({
+            queryText: '小王平常喜歡做什麼？',
+            scope,
+            askerUserIds: ['u-lin'],
+            profilesInScope: h.runtime.profiles.listActiveProfilesInScope(scope),
+        });
+        expect(ambRes.targetUserIds).toEqual([]);
+        expect(ambRes.ambiguousUserIds.sort()).toEqual(['u-w1', 'u-w2']);
+
+        await h.cleanup();
+    });
+
+    it('Separates plural group pronouns and open "who" queries from singular first-person self-reference', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-5b', 'c-1');
+
+        // Seed u-lin (asker), u-mei (allergy holder), u-kai (group meetup owner)
+        h.runtime.profiles.touchUser(scope, 'u-lin', '小林');
+        h.runtime.profiles.touchUser(scope, 'u-mei', '小美');
+        h.runtime.profiles.touchUser(scope, 'u-kai', '阿凱');
+
+        const meiAllergy = extractMemoryCandidates({
+            scope,
+            messageId: 'grp-1',
+            authorId: 'u-mei',
+            authorName: '小美',
+            content: '提醒一下聚餐不要點花生的料理，我對花生嚴重過敏',
+        });
+        for (const c of meiAllergy) h.runtime.memoryStore.ingestCandidate(scope, c);
+
+        h.runtime.memoryStore.addExplicitMemory({
+            scope,
+            actorUserId: 'u-kai',
+            actorName: '阿凱',
+            content: '我們群組每週三晚上九點都會固定打魔物獵人',
+            topics: ['遊戲'],
+        });
+
+        const profilesInScope = h.runtime.profiles.listActiveProfilesInScope(scope);
+
+        // 1. Open group query with plural pronoun ("我們群裡有誰...") MUST NOT lock to asker!
+        const openRes = resolveQueryTargetUsers({
+            queryText: '我們群裡有誰對堅果類或花生會過敏？',
+            scope,
+            askerUserIds: ['u-lin'],
+            profilesInScope,
+        });
+        expect(openRes.isGroupWideQuery).toBe(true);
+        expect(openRes.hasSelfReferenceCue).toBe(false);
+        expect(openRes.targetUserIds).toEqual([]);
+
+        const allergyHits = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '我們群裡有誰對堅果類或花生會過敏？',
+            askerUserIds: ['u-lin'],
+            useDeltaLedger: false,
+        });
+        expect(allergyHits.length).toBeGreaterThan(0);
+        expect(allergyHits[0]!.memory.ownerUserId).toBe('u-mei');
+        expect(allergyHits[0]!.memory.content).toContain('花生');
+
+        // 2. Polite ask + open group query ("幫我查一下群裡有誰...") ALSO stays open!
+        const politeOpen = resolveQueryTargetUsers({
+            queryText: '幫我查一下群裡有誰對花生過敏',
+            scope,
+            askerUserIds: ['u-lin'],
+            profilesInScope,
+        });
+        expect(politeOpen.isGroupWideQuery).toBe(true);
+        expect(politeOpen.targetUserIds).toEqual([]);
+
+        // 3. Plural-only group question ("我們群組每週三固定打什麼遊戲？") asked by ANOTHER user finds u-kai's group rule!
+        const groupGameHits = h.runtime.retriever.retrieve({
+            scope,
+            queryText: '我們群組每週三晚上固定打什麼遊戲？',
+            askerUserIds: ['u-lin'],
+            useDeltaLedger: false,
+        });
+        expect(groupGameHits.some((r) => r.memory.content.includes('魔物獵人'))).toBe(true);
+
+        // 4. Singular first-person self-reference ("我之前說我對什麼過敏？") STILL binds cleanly to asker!
+        const selfRes = resolveQueryTargetUsers({
+            queryText: '我之前說我對什麼東西過敏？',
+            scope,
+            askerUserIds: ['u-mei'],
+            profilesInScope,
+        });
+        expect(selfRes.isGroupWideQuery).toBe(false);
+        expect(selfRes.hasSelfReferenceCue).toBe(true);
+        expect(selfRes.targetUserIds).toEqual(['u-mei']);
+
+        await h.cleanup();
+    });
+});

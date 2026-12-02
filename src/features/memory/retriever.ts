@@ -593,7 +593,7 @@ export class MemoryRetriever {
         ? 1.0
         : ambiguousPersonHit
           ? 0.45
-          : targetSet.size === 0 && askerHit
+          : targetSet.size === 0 && !targetResolution.isGroupWideQuery && askerHit
             ? 0.25
             : 0.0;
       const topic = attributeHit ? 1.0 : topicHit ? 0.6 : 0.0;
