@@ -494,3 +494,106 @@ describe('v0.4 P1-1: Single/Multi-Value Facts, Polarity-Scoped FactKeys & Legacy
         await h.cleanup();
     });
 });
+
+describe('v0.4 P1-2: Multi-Clause Segmentation, Subject/Conditional/Quote Guards & Natural Update Extraction', () => {
+    it('Extracts multi-clause coexisting preferences, allergies, and commitments in a single message', () => {
+        const scope = makeChannelScope('g-p1-2', 'c-1');
+        const cands = extractMemoryCandidates({
+            scope,
+            messageId: 'mc-1',
+            authorId: 'u-mei',
+            authorName: '小美',
+            content: '我超愛吃豚骨拉麵，而且我也完全不吃香菜，下週六計畫要帶麻糬去獸醫院打疫苗',
+        });
+        expect(cands.some((c) => c.factKey?.includes(':pref:food:like:') && c.content.includes('豚骨拉麵'))).toBe(true);
+        expect(cands.some((c) => c.factKey?.includes(':avoid:food:') && c.content.includes('香菜'))).toBe(true);
+        expect(cands.some((c) => c.category === 'commitment' && c.content.includes('獸醫院'))).toBe(true);
+
+        const allergyCands = extractMemoryCandidates({
+            scope,
+            messageId: 'mc-2',
+            authorId: 'u-mei',
+            authorName: '小美',
+            content: '順便講一下我對堅果類跟花生嚴重過敏，聚餐不能碰',
+        });
+        expect(allergyCands.some((c) => c.factKey?.includes(':allergy:') && c.content.includes('過敏'))).toBe(true);
+    });
+
+    it('Rejects hypothetical conditionals, quoted speech, questions, and third-person/kinship statements while preserving genuine self clauses', () => {
+        const scope = makeChannelScope('g-p1-2g', 'c-1');
+
+        // Conditionals / hypotheticals MUST NOT become confirmed facts
+        expect(
+            extractMemoryCandidates({
+                scope,
+                messageId: 'g-1',
+                authorId: 'u-1',
+                authorName: 'Alice',
+                content: '如果我中樂透的話，我就搬去東京住，每天吃壽司',
+            }),
+        ).toHaveLength(0);
+
+        // Quoted speech & third-person/kinship facts MUST NOT be attributed to the author
+        expect(
+            extractMemoryCandidates({
+                scope,
+                messageId: 'g-2',
+                authorId: 'u-1',
+                authorName: 'Alice',
+                content: '我朋友住在高雄，他說「我超愛喝冰美式」，另外我哥養了一隻柯基犬',
+            }),
+        ).toHaveLength(0);
+
+        // Questions MUST NOT become facts
+        expect(
+            extractMemoryCandidates({
+                scope,
+                messageId: 'g-3',
+                authorId: 'u-1',
+                authorName: 'Alice',
+                content: '我住在哪裡？你記得我喜歡吃什麼嗎？',
+            }),
+        ).toHaveLength(0);
+
+        // Mixed third-person + genuine self clause: extracts ONLY the author's own preference!
+        const mixed = extractMemoryCandidates({
+            scope,
+            messageId: 'g-4',
+            authorId: 'u-1',
+            authorName: 'Alice',
+            content: '我室友超討厭喝咖啡，不過我每天早上都超愛喝手沖美式',
+        });
+        expect(mixed).toHaveLength(1);
+        expect(mixed[0]!.content).toContain('手沖美式');
+        expect(mixed[0]!.content).not.toContain('室友');
+    });
+
+    it('Coalesces abandoned-item + replacement clauses so game/drink/location updates cleanly supersede stale memories', async () => {
+        const h = createTestHarness({ useLlmDreaming: false });
+        const scope = makeChannelScope('g-p1-2u', 'c-1');
+
+        const oldGame = extractMemoryCandidates({
+            scope,
+            messageId: 'u-1',
+            authorId: 'u-kai',
+            authorName: '阿凱',
+            content: '我平常都玩原神',
+        });
+        const oldGameRec = h.runtime.memoryStore.ingestCandidate(scope, oldGame[0]!).memory!;
+
+        const switchGame = extractMemoryCandidates({
+            scope,
+            messageId: 'u-2',
+            authorId: 'u-kai',
+            authorName: '阿凱',
+            content: '早就退坑不玩原神了，最近都在玩薩爾達王國之淚',
+        });
+        expect(switchGame).toHaveLength(1);
+        const res = h.runtime.memoryStore.ingestCandidate(scope, switchGame[0]!);
+        expect(res.action).toBe('superseded');
+        expect(h.runtime.memoryStore.getById(oldGameRec.id)?.status).toBe('superseded');
+        expect(res.memory?.content).toContain('薩爾達');
+
+        await h.cleanup();
+    });
+});
