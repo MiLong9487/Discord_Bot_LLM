@@ -1,8 +1,13 @@
 export { GroupChatterState, type ChannelLedger, type GroupChatterConfig } from './chatterState.js';
 export {
+    addressesOtherHumanParticipant,
+    detectImplicitBotAddress,
+    isPluralGroupAddress,
     ResponseDecisionEngine,
     type DecisionAction,
     type FastModelGateFn,
+    type ImplicitAddressReason,
+    type ImplicitAddressResult,
     type IncomingChatEvent,
     type ReplyIntent,
     type ResponseDecision,
@@ -23,11 +28,13 @@ export {
 } from './replyFormatter.js';
 export {
     evaluateProactiveEligibility,
+    getLocalDateKey,
     getLocalHour,
     isWithinActiveHours,
     ProactiveScheduler,
     type ProactiveChannelPolicy,
     type ProactiveEligibilityInput,
+    type ProactiveTriggerOutcome,
 } from './proactive.js';
 export {
     analyzeIncomingTriggers,

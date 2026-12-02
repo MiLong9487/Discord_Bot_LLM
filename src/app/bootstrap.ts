@@ -15,7 +15,7 @@ import {
 import { loadCommands, syncApplicationCommands } from './commandLoader.js';
 import { registerInteractions } from './interactions.js';
 import { acquireLockfile } from './lockfile.js';
-import { registerMessageRouter } from './messageRouter.js';
+import { createChannelAdapter, registerMessageRouter } from './messageRouter.js';
 import { createAppRuntime, type AppRuntime } from './runtime.js';
 
 export interface StartBotOptions {
@@ -64,7 +64,22 @@ export async function startBot(options: StartBotOptions = {}): Promise<StartedBo
     const disposers: Array<() => Promise<void> | void> = [];
 
     try {
-        runtime = options.runtime ?? createAppRuntime({ config, logger });
+        runtime =
+            options.runtime ??
+            createAppRuntime({
+                config,
+                logger,
+                onProactiveAdapter: async scope => {
+                    if (!client || !client.isReady()) return null;
+                    const targetChannelId = scope.threadId ?? scope.channelId;
+                    if (!targetChannelId) return null;
+                    const cached = client.channels.cache.get(targetChannelId);
+                    const channel =
+                        cached ?? (await client.channels.fetch(targetChannelId).catch(() => null));
+                    if (!channel || !channel.isSendable()) return null;
+                    return createChannelAdapter(channel);
+                },
+            });
 
         // Minimal intents only — intentionally omits GuildVoiceStates and never modifies Presence/avatar/voice!
         client =

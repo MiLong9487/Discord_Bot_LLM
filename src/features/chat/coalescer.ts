@@ -208,5 +208,6 @@ function resolveDominantIntent(messages: QueuedMessage[]): ReplyIntent {
   if (messages.some((m) => m.intent === 'direct')) return 'direct';
   if (messages.some((m) => m.intent === 'addressed')) return 'addressed';
   if (messages.some((m) => m.intent === 'continued')) return 'continued';
+  if (messages.some((m) => m.intent === 'implicit')) return 'implicit';
   return 'interject';
 }

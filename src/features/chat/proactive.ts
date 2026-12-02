@@ -22,8 +22,30 @@ export interface ProactiveEligibilityInput {
   lastUserMessageAtMs: number;
   lastBotReplyAtMs: number;
   lastProactiveAtMs: number;
+  /** Optional timestamp of last proactive attempt (including [SILENT] declines) used for cooldown throttling. */
+  lastProactiveCooldownAtMs?: number;
   proactiveCountToday: number;
   maxFreshHours: number;
+}
+
+export type ProactiveTriggerOutcome = 'sent' | 'silent' | 'skipped' | boolean | void;
+
+export function getLocalDateKey(nowMs: number, timezone: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      timeZone: timezone,
+    }).formatToParts(new Date(nowMs));
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {
+    // Fallback to UTC date below
+  }
+  return new Date(nowMs).toISOString().slice(0, 10);
 }
 
 export function getLocalHour(nowMs: number, timezone: string): number {
@@ -63,22 +85,27 @@ export function evaluateProactiveEligibility(
     return { eligible: false, reason: 'no_user_history' };
   }
 
-  // Hard no-monologue rule: NEVER speak proactively twice in a row with no human message in between
-  if (input.lastBotReplyAtMs >= input.lastUserMessageAtMs) {
+  // Hard no-monologue rule: NEVER speak proactively twice in a row with no human message in between.
+  // Normal replies answering a human do NOT block proactive speaking once the channel goes idle.
+  if (input.lastProactiveAtMs > 0 && input.lastProactiveAtMs >= input.lastUserMessageAtMs) {
     return { eligible: false, reason: 'no_monologue_guard' };
   }
 
-  const idleMs = input.nowMs - input.lastUserMessageAtMs;
+  const lastActivityAtMs = Math.max(input.lastUserMessageAtMs, input.lastBotReplyAtMs);
+  const idleMs = input.nowMs - lastActivityAtMs;
   if (idleMs < input.policy.idleMinutes * 60_000) {
     return { eligible: false, reason: 'not_idle_enough' };
   }
-  if (idleMs > input.maxFreshHours * 3_600_000) {
+
+  const humanAgeMs = input.nowMs - input.lastUserMessageAtMs;
+  if (humanAgeMs > input.maxFreshHours * 3_600_000) {
     return { eligible: false, reason: 'channel_too_stale' };
   }
 
+  const cooldownRefMs = Math.max(input.lastProactiveAtMs, input.lastProactiveCooldownAtMs ?? 0);
   if (
-    input.lastProactiveAtMs > 0 &&
-    input.nowMs - input.lastProactiveAtMs < input.policy.cooldownMinutes * 60_000
+    cooldownRefMs > 0 &&
+    input.nowMs - cooldownRefMs < input.policy.cooldownMinutes * 60_000
   ) {
     return { eligible: false, reason: 'proactive_cooldown' };
   }
@@ -94,7 +121,8 @@ export class ProactiveScheduler {
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   private activeSweep: Promise<string | null> | null = null;
-  private readonly lastTriggerMs = new Map<string, number>();
+  private readonly lastSentMs = new Map<string, number>();
+  private readonly lastAttemptMs = new Map<string, number>();
   private readonly dailyCounters = new Map<string, { dateKey: string; count: number }>();
 
   constructor(
@@ -102,7 +130,7 @@ export class ProactiveScheduler {
     private readonly db: BotDatabase,
     private readonly chatter: GroupChatterState,
     private readonly isScopeBusy: (scopeKey: string) => boolean,
-    private readonly onTrigger: (scope: ConversationScope) => Promise<void>,
+    private readonly onTrigger: (scope: ConversationScope) => Promise<ProactiveTriggerOutcome>,
     private readonly logger: Logger,
     private readonly rng: () => number = () => Math.random(),
   ) {}
@@ -205,7 +233,7 @@ export class ProactiveScheduler {
     const run = (async (): Promise<string | null> => {
       const policies = this.listEnabledPolicies();
       if (policies.length === 0) return null;
-      const todayKey = new Date(nowMs).toISOString().slice(0, 10);
+      const todayKey = getLocalDateKey(nowMs, this.config.bot.timezone);
 
       for (const policy of policies) {
         if (this.stopped) return null;
@@ -216,17 +244,31 @@ export class ProactiveScheduler {
         }
 
         const ledger = this.chatter.getOrCreate(policy.scopeKey);
+        const persisted = this.readPersistedScopeActivity(policy.scopeKey, nowMs, todayKey);
         const daily = this.dailyCounters.get(policy.scopeKey);
-        const countToday = daily && daily.dateKey === todayKey ? daily.count : 0;
+        const inMemCountToday = daily && daily.dateKey === todayKey ? daily.count : 0;
+        const countToday = Math.max(inMemCountToday, persisted.proactiveTurnsToday);
+
+        const lastUserMessageAtMs = Math.max(ledger.lastUserMessageAtMs, persisted.lastUserMs);
+        const lastBotReplyAtMs = Math.max(ledger.lastBotReplyAtMs, persisted.lastBotMs);
+        const lastProactiveAtMs = Math.max(
+          this.lastSentMs.get(policy.scopeKey) ?? 0,
+          persisted.lastProactiveMs,
+        );
+        const lastProactiveCooldownAtMs = Math.max(
+          this.lastAttemptMs.get(policy.scopeKey) ?? 0,
+          lastProactiveAtMs,
+        );
 
         const check = evaluateProactiveEligibility({
           policy,
           nowMs,
           timezone: this.config.bot.timezone,
           isBusy: this.isScopeBusy(policy.scopeKey),
-          lastUserMessageAtMs: ledger.lastUserMessageAtMs,
-          lastBotReplyAtMs: ledger.lastBotReplyAtMs,
-          lastProactiveAtMs: this.lastTriggerMs.get(policy.scopeKey) ?? 0,
+          lastUserMessageAtMs,
+          lastBotReplyAtMs,
+          lastProactiveAtMs,
+          lastProactiveCooldownAtMs,
           proactiveCountToday: countToday,
           maxFreshHours: this.config.proactive.maxFreshHours,
         });
@@ -234,15 +276,26 @@ export class ProactiveScheduler {
         if (!check.eligible) continue;
         if (this.rng() > this.config.proactive.triggerChance) continue;
 
-        // Consume cooldown & daily quota BEFORE invoking agent (at most 1 channel per sweep)
-        this.lastTriggerMs.set(policy.scopeKey, nowMs);
-        this.dailyCounters.set(policy.scopeKey, { dateKey: todayKey, count: countToday + 1 });
-
+        let outcome: ProactiveTriggerOutcome;
         try {
-          await this.onTrigger(scope);
+          outcome = await this.onTrigger(scope);
         } catch (err) {
+          this.lastAttemptMs.set(policy.scopeKey, nowMs);
           this.logger.warn('Proactive trigger failed', { scopeKey: policy.scopeKey, err });
+          return policy.scopeKey;
         }
+
+        if (outcome === 'skipped') {
+          continue;
+        }
+
+        this.lastAttemptMs.set(policy.scopeKey, nowMs);
+        if (outcome === 'silent' || outcome === false) {
+          return policy.scopeKey;
+        }
+
+        this.lastSentMs.set(policy.scopeKey, nowMs);
+        this.dailyCounters.set(policy.scopeKey, { dateKey: todayKey, count: countToday + 1 });
         return policy.scopeKey;
       }
 
@@ -258,4 +311,63 @@ export class ProactiveScheduler {
       }
     }
   }
+
+  private readPersistedScopeActivity(
+    scopeKey: string,
+    nowMs: number,
+    todayKey: string,
+  ): {
+    lastUserMs: number;
+    lastBotMs: number;
+    lastProactiveMs: number;
+    proactiveTurnsToday: number;
+  } {
+    const summary = this.db.sqlite
+      .prepare(
+        `SELECT
+           MAX(CASE WHEN role = 'user' THEN created_at END) AS last_user_at,
+           MAX(CASE WHEN role = 'assistant' THEN created_at END) AS last_bot_at,
+           MAX(CASE WHEN role = 'assistant' AND author_id = 'bot:proactive' THEN created_at END) AS last_proactive_at
+         FROM messages
+         WHERE scope_key = ? AND deleted_at IS NULL`,
+      )
+      .get(scopeKey) as
+      | { last_user_at: string | null; last_bot_at: string | null; last_proactive_at: string | null }
+      | undefined;
+
+    const lastUserMs = parseIsoToMs(summary?.last_user_at);
+    const lastBotMs = parseIsoToMs(summary?.last_bot_at);
+    const lastProactiveMs = parseIsoToMs(summary?.last_proactive_at);
+
+    let proactiveTurnsToday = 0;
+    if (lastProactiveMs > 0) {
+      const lookbackIso = new Date(nowMs - 48 * 3_600_000).toISOString();
+      const rows = this.db.sqlite
+        .prepare(
+          `SELECT created_at FROM messages
+           WHERE scope_key = ? AND deleted_at IS NULL AND role = 'assistant' AND author_id = 'bot:proactive' AND created_at >= ?
+           ORDER BY created_at ASC`,
+        )
+        .all(scopeKey, lookbackIso) as Array<{ created_at: string }>;
+
+      let lastClusterMs = -Infinity;
+      for (const row of rows) {
+        const ts = parseIsoToMs(row.created_at);
+        if (ts <= 0) continue;
+        if (getLocalDateKey(ts, this.config.bot.timezone) !== todayKey) continue;
+        if (ts - lastClusterMs > 30_000) {
+          proactiveTurnsToday++;
+        }
+        lastClusterMs = ts;
+      }
+    }
+
+    return { lastUserMs, lastBotMs, lastProactiveMs, proactiveTurnsToday };
+  }
+}
+
+function parseIsoToMs(value: unknown): number {
+  if (typeof value !== 'string' || value.length === 0) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
 }

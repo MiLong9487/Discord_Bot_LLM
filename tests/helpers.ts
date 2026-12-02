@@ -19,7 +19,7 @@ export interface TestHarness {
     cleanup: () => Promise<void>;
 }
 
-export function createMemoryAdapter(): {
+export function createMemoryAdapter(idPrefix = 'sent'): {
     adapter: OutboundReplyAdapter;
     sent: Array<{ text: string; replyToMessageId?: string }>;
     typingStarted: number;
@@ -37,7 +37,7 @@ export function createMemoryAdapter(): {
         },
         sendBubble: async (text, options) => {
             sent.push({ text, replyToMessageId: options.replyToMessageId });
-            return `sent-${sent.length}`;
+            return `${idPrefix}-${sent.length}`;
         },
     };
     return {
@@ -63,9 +63,14 @@ export function createTestHarness(options: {
     rng?: () => number;
     useLlmDreaming?: boolean;
     discordOverrides?: Partial<AppConfig['discord']>;
+    groupChatOverrides?: Partial<AppConfig['groupChat']>;
+    proactiveOverrides?: Partial<AppConfig['proactive']>;
     toolsOverrides?: Partial<AppConfig['tools']>;
     fetchImpl?: FetchLike;
     urlLookup?: HostnameLookupFn;
+    onProactiveAdapter?: (
+        scope: import('../src/shared/security/index.js').ConversationScope,
+    ) => Promise<OutboundReplyAdapter | null> | OutboundReplyAdapter | null;
 } = {}): TestHarness {
     const ownsTmpDir = !options.tmpDir;
     const tmpDir = options.tmpDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-test-'));
@@ -116,6 +121,11 @@ export function createTestHarness(options: {
             coalesceWindowMs: options.coalesceWindowMs ?? 0,
             bubbleDelayMs: 0,
             bareMentionDebounceMs: 0,
+            ...options.groupChatOverrides,
+        },
+        proactive: {
+            ...base.proactive,
+            ...options.proactiveOverrides,
         },
     };
 
@@ -136,6 +146,7 @@ export function createTestHarness(options: {
         useLlmDreaming: options.useLlmDreaming ?? false,
         fetchImpl: options.fetchImpl,
         urlLookup: options.urlLookup,
+        onProactiveAdapter: options.onProactiveAdapter,
     });
 
     return {

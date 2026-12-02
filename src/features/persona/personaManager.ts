@@ -112,7 +112,7 @@ export interface TurnPromptInput {
   channelName?: string;
   guildName?: string;
   activeTopic?: string;
-  intent: 'direct' | 'addressed' | 'continued' | 'interject' | 'backlog' | 'proactive';
+  intent: 'direct' | 'addressed' | 'continued' | 'implicit' | 'interject' | 'backlog' | 'proactive';
   participants?: Array<{ userId: string; displayName: string; summary?: string }>;
   recalledMemories?: Array<{
     id: string;
@@ -385,7 +385,11 @@ export class PersonaManager {
       );
     }
 
-    if (input.intent === 'interject') {
+    if (input.intent === 'implicit') {
+      sections.push(
+        '提示：對方沒有直接 @你或指名你的名字，但語氣疑似是在對你說話或延續剛才與你的對話。請結合近期頻道脈絡判斷：若確實是對你說，請依既有人格自然回應；若其實是在跟其他群友對話、並非對你說，請直接輸出 [SILENT]。',
+      );
+    } else if (input.intent === 'interject') {
       sections.push('提示：這不是直接點名你的訊息，請依既有人格判斷是否有自然切入點；若有則以原有人格回應，否則直接輸出 [SILENT]。');
     } else if (input.intent === 'proactive') {
       sections.push('提示：頻道安靜了一陣子，若適合延續先前脈絡或開啟話題，請依既有人格回應；若無必要請直接輸出 [SILENT]。');
@@ -413,6 +417,8 @@ function describeIntent(intent: TurnPromptInput['intent']): string {
       return '被 @提及或直接回覆';
     case 'continued':
       return '短時間延續對話（免 @ 接話）';
+    case 'implicit':
+      return '未指名但疑似對你說話（可選擇 [SILENT]）';
     case 'interject':
       return '群聊熱絡插話（可選擇 [SILENT]）';
     case 'backlog':

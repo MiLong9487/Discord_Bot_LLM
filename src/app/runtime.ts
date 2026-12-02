@@ -48,7 +48,9 @@ export interface CreateAppRuntimeOptions {
     useLlmDreaming?: boolean;
     fetchImpl?: FetchLike;
     urlLookup?: HostnameLookupFn;
-    onProactiveAdapter?: (scope: ConversationScope) => OutboundReplyAdapter | null;
+    onProactiveAdapter?: (
+        scope: ConversationScope,
+    ) => Promise<OutboundReplyAdapter | null> | OutboundReplyAdapter | null;
 }
 
 export function createAppRuntime(options: CreateAppRuntimeOptions): AppRuntime {

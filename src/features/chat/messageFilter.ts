@@ -60,6 +60,8 @@ export interface TriggerAnalysisResult {
     repliesToForeignSharedBot: boolean;
     /** True when the message mentions another human user (excluding bot ID). */
     mentionsOtherHumans: boolean;
+    /** True when replying directly to another human user's message (even with reply ping OFF). */
+    repliesToOtherHuman: boolean;
     /** When replying to another backend's message without active @mention, suppress implicit follow-up/interject. */
     suppressImplicitTrigger: boolean;
 }
@@ -84,6 +86,14 @@ export function analyzeIncomingTriggers(input: TriggerAnalysisInput): TriggerAna
             !repliesToOwnedAi,
     );
 
+    const repliesToOtherHuman = Boolean(
+        input.replyToMessageId &&
+            !repliesToOwnedAi &&
+            !repliesToForeignSharedBot &&
+            input.replyAuthorId &&
+            input.replyAuthorId !== input.botId,
+    );
+
     // Reply auto-mention adds replyAuthorId to mentions.users; treat other humans as explicit mentions.
     const mentionsOtherHumans = input.mentionedHumanIds.some(uid => uid !== input.botId);
 
@@ -94,6 +104,7 @@ export function analyzeIncomingTriggers(input: TriggerAnalysisInput): TriggerAna
         repliesToOwnedAi,
         repliesToForeignSharedBot,
         mentionsOtherHumans,
+        repliesToOtherHuman,
         suppressImplicitTrigger,
     };
 }

@@ -25,9 +25,12 @@ export interface ChannelLedger {
     untilMs: number;
     turnsUsed: number;
     interposeSnapshot: number;
+    interposedByOther: boolean;
   };
   /** Escalating pity counter for hot-group interjection. */
   interjectMisses: number;
+  /** Number of non-bot user messages received since the bot's most recent reply in this channel. */
+  userMessagesSinceLastBotReply: number;
   /** Timestamps for proactive & rate-limit accounting. */
   lastUserMessageAtMs: number;
   lastBotReplyAtMs: number;
@@ -50,6 +53,7 @@ export class GroupChatterState {
         heatEvents: [],
         participants: new Map(),
         interjectMisses: 0,
+        userMessagesSinceLastBotReply: 0,
         lastUserMessageAtMs: 0,
         lastBotReplyAtMs: 0,
         botReplyTimestampsMs: [],
@@ -67,7 +71,12 @@ export class GroupChatterState {
     const ledger = this.getOrCreate(scopeKey);
     ledger.interposeSeq++;
     ledger.anchorSeq++;
+    ledger.userMessagesSinceLastBotReply++;
     ledger.lastUserMessageAtMs = input.nowMs;
+
+    if (ledger.followUp && ledger.followUp.userId !== input.userId) {
+      ledger.followUp.interposedByOther = true;
+    }
 
     ledger.heatEvents.push({ atMs: input.nowMs, userId: input.userId });
     this.pruneHeat(ledger, input.nowMs);
@@ -99,12 +108,13 @@ export class GroupChatterState {
     input: {
       replyText: string;
       targetUserId?: string;
-      intent: 'direct' | 'addressed' | 'continued' | 'interject' | 'backlog' | 'proactive';
+      intent: 'direct' | 'addressed' | 'continued' | 'implicit' | 'interject' | 'backlog' | 'proactive';
       nowMs: number;
     },
   ): void {
     const ledger = this.getOrCreate(scopeKey);
     ledger.anchorSeq++;
+    ledger.userMessagesSinceLastBotReply = 0;
     ledger.lastBotReplyAtMs = input.nowMs;
     ledger.lastBotReplyText = {
       text: input.replyText,
@@ -120,10 +130,10 @@ export class GroupChatterState {
       ledger.perUserLastReplyMs.set(input.targetUserId, input.nowMs);
     }
 
-    // Grant 1:1 follow-up ONLY on addressed/continued turns; NEVER on interject/proactive!
+    // Grant 1:1 follow-up on addressed/continued/implicit turns; NEVER on interject/proactive!
     if (
       input.targetUserId &&
-      (input.intent === 'addressed' || input.intent === 'continued') &&
+      (input.intent === 'addressed' || input.intent === 'continued' || input.intent === 'implicit') &&
       this.config.followUpWindowMs > 0
     ) {
       const prevTurns =
@@ -135,6 +145,7 @@ export class GroupChatterState {
         untilMs: input.nowMs + this.config.followUpWindowMs,
         turnsUsed: prevTurns + 1,
         interposeSnapshot: ledger.interposeSeq,
+        interposedByOther: false,
       };
       ledger.interjectMisses = 0;
     } else if (input.intent === 'interject' || input.intent === 'proactive') {

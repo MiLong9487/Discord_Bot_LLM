@@ -80,7 +80,9 @@ export interface ConversationServiceDependencies {
     rng?: () => number;
     fetchImpl?: FetchLike;
     urlLookup?: HostnameLookupFn;
-    onProactiveAdapter?: (scope: ConversationScope) => OutboundReplyAdapter | null;
+    onProactiveAdapter?: (
+        scope: ConversationScope,
+    ) => Promise<OutboundReplyAdapter | null> | OutboundReplyAdapter | null;
 }
 
 /**
@@ -112,17 +114,33 @@ export class ConversationService {
                 authorName: string;
                 content: string;
                 activeTopic?: string;
+                mode?: 'addressed_check' | 'interject';
             }): Promise<boolean> => {
                 const gateProvider = (deps.config.groupChat.decisionGateProvider ||
                     deps.providerManager.getPrimaryProviderId()) as ProviderId;
+                const recent = deps.archive.getRecentByScope(input.scope.scopeKey, 6);
+                const recentLines = recent
+                    .map(m => `${m.authorName}: ${m.content.slice(0, 140)}`)
+                    .join('\n');
+                const botIdentity = [deps.config.bot.name, ...deps.config.bot.aliases].join(' / ');
+                const isAddressedCheck = input.mode === 'addressed_check';
+                const systemPrompt = isAddressedCheck
+                    ? `你是群聊對象判斷器。AI 群友名稱為「${botIdentity}」。請根據近期對話脈絡，判斷最新這則訊息是否「明確是在對 AI 說話或延續與 AI 的對話」，而不是群友之間在互相聊天。只需回答 YES 或 NO。`
+                    : `你是群聊插話判斷器。AI 群友名稱為「${botIdentity}」。只需回答 YES 或 NO：若群友的這句話適合 AI 群友自然簡短接一句，回答 YES；否則回答 NO。`;
+                const userPrompt = [
+                    `話題：${input.activeTopic ?? '無'}`,
+                    recentLines ? `近期對話：\n${recentLines}` : '',
+                    `最新訊息：\n${input.authorName}: ${input.content}`,
+                ]
+                    .filter(Boolean)
+                    .join('\n\n');
                 try {
                     const res = await deps.providerManager.sendWithFallback({
                         preferredProvider: gateProvider,
                         request: {
                             scopeKey: `gate:${input.scope.scopeKey}`,
-                            systemPrompt:
-                                '你是群聊插話判斷器。只需回答 YES 或 NO：若群友的這句話適合 AI 群友自然簡短接一句，回答 YES；否則回答 NO。',
-                            userPrompt: `話題：${input.activeTopic ?? '無'}\n${input.authorName}: ${input.content}`,
+                            systemPrompt,
+                            userPrompt,
                             model: deps.config.groupChat.decisionGateModel || undefined,
                             effort: 'low',
                             timeoutMs: 12_000,
@@ -166,11 +184,12 @@ export class ConversationService {
             deps.chatter,
             scopeKey => deps.coordinator.isBusy(scopeKey),
             async scope => {
-                if (this.stopped) return;
+                if (this.stopped || deps.coordinator.isBusy(scope.scopeKey)) return 'skipped';
                 const adapter =
-                    deps.onProactiveAdapter?.(scope) ?? this.scopeAdapters.get(scope.scopeKey) ?? null;
-                if (!adapter) return;
-                await this.executeProactiveTurn(scope, adapter);
+                    (await deps.onProactiveAdapter?.(scope)) ?? this.scopeAdapters.get(scope.scopeKey) ?? null;
+                if (!adapter) return 'skipped';
+                const sent = await this.executeProactiveTurn(scope, adapter);
+                return sent ? 'sent' : 'silent';
             },
             deps.logger.child({ mod: 'proactive' }),
             deps.rng ?? (() => Math.random()),
@@ -624,7 +643,7 @@ export class ConversationService {
                 }
 
                 const shouldQuote =
-                    batch.intent === 'addressed' &&
+                    (batch.intent === 'addressed' || batch.intent === 'implicit') &&
                     this.deps.chatter.shouldQuoteTarget(batch.scope.scopeKey, batch.primaryAnchorSeq);
 
                 const sentBubbles: string[] = [];
@@ -827,8 +846,14 @@ export class ConversationService {
             const formatted = formatDiscordReply(res.text, { maxBubbles: 2 });
             if (formatted.silent || formatted.bubbles.length === 0) return false;
 
-            for (const bubble of formatted.bubbles) {
+            for (let i = 0; i < formatted.bubbles.length; i++) {
+                const bubble = formatted.bubbles[i]!;
                 const sentId = await adapter.sendBubble(bubble, {});
+                const sentAtIso = new Date(this.now()).toISOString();
+                const persistedMsgId =
+                    typeof sentId === 'string' && sentId.length > 0
+                        ? sentId
+                        : `proactive-${scope.scopeKey}-${i}-${this.now()}`;
                 if (typeof sentId === 'string' && sentId.length > 0) {
                     this.deps.outboundMessages.recordSentMessage({
                         discordMessageId: sentId,
@@ -836,9 +861,18 @@ export class ConversationService {
                         channelId: scope.threadId ?? scope.channelId ?? scope.scopeKey,
                         guildId: scope.guildId ?? null,
                         retentionDays: this.deps.config.discord.outboundMessageRetentionDays,
-                        createdAt: new Date(this.now()).toISOString(),
+                        createdAt: sentAtIso,
                     });
                 }
+                this.deps.archive.append({
+                    discordMessageId: persistedMsgId,
+                    scope,
+                    authorId: 'bot:proactive',
+                    authorName: this.deps.config.bot.name,
+                    role: 'assistant',
+                    content: bubble,
+                    createdAt: sentAtIso,
+                });
             }
             this.deps.chatter.recordBotReply(scope.scopeKey, {
                 replyText: formatted.rawClean,

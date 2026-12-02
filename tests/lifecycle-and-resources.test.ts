@@ -314,4 +314,80 @@ try {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
+
+    it('startBot wires onProactiveAdapter so ProactiveScheduler can fetch & send to channels after restart without prior inbound traffic', async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-bot-llm-proactive-wire-'));
+        try {
+            const baseCfg = makeTempConfig(tmpDir);
+            const config = {
+                ...baseCfg,
+                proactive: {
+                    ...baseCfg.proactive,
+                    triggerChance: 1,
+                },
+            };
+            const sentMessages: string[] = [];
+            let fetchedChannelId: string | null = null;
+            const fakeClient = new FakeGatewayClient() as FakeGatewayClient & {
+                isReady: () => boolean;
+                channels: {
+                    cache: Map<string, unknown>;
+                    fetch: (id: string) => Promise<unknown>;
+                };
+            };
+            fakeClient.isReady = () => true;
+            fakeClient.channels = {
+                cache: new Map(),
+                fetch: async (id: string) => {
+                    fetchedChannelId = id;
+                    return {
+                        isSendable: () => true,
+                        sendTyping: async () => {},
+                        send: async (payload: { content: string }) => {
+                            sentMessages.push(payload.content);
+                            return { id: `pro-sent-${sentMessages.length}` };
+                        },
+                    };
+                },
+            };
+
+            const started = await startBot({
+                config,
+                logger: createSilentLogger(),
+                handleSignals: false,
+                syncCommands: false,
+                clientFactory: () => fakeClient as unknown as Client,
+            });
+
+            try {
+                const scope = {
+                    scopeType: 'channel' as const,
+                    scopeKey: 'guild:700000000000000001:channel:710000000000000001',
+                    guildId: '700000000000000001',
+                    channelId: '710000000000000001',
+                };
+                const noonTaipeiMs = Date.parse('2026-11-29T04:00:00Z');
+                started.runtime.conversation.proactive.setChannelProactive(scope, true);
+                started.runtime.archive.append({
+                    discordMessageId: 'seed-user-1',
+                    scope,
+                    authorId: 'user-1',
+                    authorName: '阿明',
+                    role: 'user',
+                    content: '今天上班好累喔',
+                    createdAt: new Date(noonTaipeiMs - 60 * 60_000).toISOString(),
+                });
+
+                // Notice: zero messages routed via MessageCreate since startup, so in-memory scopeAdapters & chatter are empty!
+                const fired = await started.runtime.conversation.proactive.sweep(noonTaipeiMs);
+                expect(fired).toBe(scope.scopeKey);
+                expect(fetchedChannelId).toBe('710000000000000001');
+                expect(sentMessages.length).toBeGreaterThanOrEqual(1);
+            } finally {
+                await started.stop();
+            }
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
 });

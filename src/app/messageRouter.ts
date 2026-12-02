@@ -133,6 +133,7 @@ export async function routeIncomingDiscordMessage(
         mentionsBot: triggers.explicitBotMention,
         mentionsOtherHumans: triggers.mentionsOtherHumans,
         repliesToBot: triggers.repliesToOwnedAi,
+        repliesToOtherHuman: triggers.repliesToOtherHuman,
         suppressImplicitTrigger: triggers.suppressImplicitTrigger,
         mentionedUserIds,
         botUserId: botId,
