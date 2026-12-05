@@ -600,6 +600,15 @@ export class ConversationService {
 
                 // Guard against stale completion if /reset, /provider, /persona reload, or /memory forget advanced generation
                 if (signal.aborted || this.stopped) {
+                    if (
+                        sendRes.providerSessionId &&
+                        sendRes.providerSessionId !== session.providerSessionId
+                    ) {
+                        void this.deps.providerManager.retireSession(
+                            sendRes.provider,
+                            sendRes.providerSessionId,
+                        );
+                    }
                     return { sentBubbles: [], silent: true };
                 }
                 const sessionUpdate = this.deps.sessions.updateAfterTurn({
@@ -611,6 +620,15 @@ export class ConversationService {
                     expectedGeneration: turnGeneration,
                 });
                 if (!sessionUpdate.updated) {
+                    if (
+                        sendRes.providerSessionId &&
+                        sendRes.providerSessionId !== session.providerSessionId
+                    ) {
+                        void this.deps.providerManager.retireSession(
+                            sendRes.provider,
+                            sendRes.providerSessionId,
+                        );
+                    }
                     this.deps.logger.info('Discarding stale turn result after concurrent session reset/switch', {
                         scopeKey: batch.scope.scopeKey,
                         turnGeneration,
@@ -831,7 +849,12 @@ export class ConversationService {
                 signal,
             });
 
-            if (signal.aborted || this.stopped) return false;
+            if (signal.aborted || this.stopped) {
+                if (res.providerSessionId && res.providerSessionId !== session.providerSessionId) {
+                    void this.deps.providerManager.retireSession(res.provider, res.providerSessionId);
+                }
+                return false;
+            }
             const sessionUpdate = this.deps.sessions.updateAfterTurn({
                 scopeKey: scope.scopeKey,
                 activeProvider: res.provider,
@@ -840,7 +863,12 @@ export class ConversationService {
                 personaRevision,
                 expectedGeneration: turnGeneration,
             });
-            if (!sessionUpdate.updated) return false;
+            if (!sessionUpdate.updated) {
+                if (res.providerSessionId && res.providerSessionId !== session.providerSessionId) {
+                    void this.deps.providerManager.retireSession(res.provider, res.providerSessionId);
+                }
+                return false;
+            }
             this.deps.memoryStore.markRecalled(recalled.map(r => r.memory.id));
 
             const formatted = formatDiscordReply(res.text, { maxBubbles: 2 });

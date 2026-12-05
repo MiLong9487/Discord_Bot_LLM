@@ -23,8 +23,35 @@ export interface SessionRecord {
   updatedAt: string;
 }
 
+export interface RetiredProviderSession {
+  scopeKey: string;
+  provider: ProviderId;
+  providerSessionId: string;
+  reason:
+    | 'reset'
+    | 'provider_switch'
+    | 'persona_changed'
+    | 'invalidated'
+    | 'guild_invalidated'
+    | 'replaced';
+}
+
+export type OnSessionRetiredCallback = (retired: RetiredProviderSession) => void;
+
 export class SessionStore {
-  constructor(private readonly db: BotDatabase) {}
+  constructor(
+    private readonly db: BotDatabase,
+    private readonly onSessionRetired?: OnSessionRetiredCallback,
+  ) {}
+
+  private notifyRetired(retired: RetiredProviderSession): void {
+    if (!retired.providerSessionId || !this.onSessionRetired) return;
+    try {
+      this.onSessionRetired(retired);
+    } catch {
+      // Best-effort cleanup hook must never break session state transitions
+    }
+  }
 
   public get(scopeKey: string): SessionRecord | null {
     const row = this.db.sqlite
@@ -75,7 +102,9 @@ export class SessionStore {
     personaRevision?: string;
     expectedGeneration?: number;
   }): { updated: boolean; session: SessionRecord | null } {
+    const prev = this.get(input.scopeKey);
     const now = new Date().toISOString();
+    const nextSessionId = input.providerSessionId || null;
     const sql =
       input.expectedGeneration !== undefined
         ? `UPDATE sessions
@@ -106,7 +135,7 @@ export class SessionStore {
       input.expectedGeneration !== undefined
         ? [
             input.activeProvider,
-            input.providerSessionId || null,
+            nextSessionId,
             input.model ?? null,
             input.effort ?? null,
             input.personaRevision ?? null,
@@ -117,7 +146,7 @@ export class SessionStore {
           ]
         : [
             input.activeProvider,
-            input.providerSessionId || null,
+            nextSessionId,
             input.model ?? null,
             input.effort ?? null,
             input.personaRevision ?? null,
@@ -126,8 +155,21 @@ export class SessionStore {
             input.scopeKey,
           ];
     const info = this.db.sqlite.prepare(sql).run(...params);
+    const updated = Number(info.changes ?? 0) > 0;
+    if (
+      updated &&
+      prev?.providerSessionId &&
+      (prev.activeProvider !== input.activeProvider || prev.providerSessionId !== nextSessionId)
+    ) {
+      this.notifyRetired({
+        scopeKey: input.scopeKey,
+        provider: prev.activeProvider,
+        providerSessionId: prev.providerSessionId,
+        reason: 'replaced',
+      });
+    }
     return {
-      updated: Number(info.changes ?? 0) > 0,
+      updated,
       session: this.get(input.scopeKey),
     };
   }
@@ -140,10 +182,14 @@ export class SessionStore {
   public invalidateStalePersonaSessions(currentRevision: string): string[] {
     const rows = this.db.sqlite
       .prepare(
-        `SELECT scope_key FROM sessions
+        `SELECT scope_key, active_provider, provider_session_id FROM sessions
          WHERE provider_session_id IS NOT NULL AND persona_revision != ?`,
       )
-      .all(currentRevision) as Array<{ scope_key: string }>;
+      .all(currentRevision) as Array<{
+      scope_key: string;
+      active_provider: string;
+      provider_session_id: string | null;
+    }>;
     if (rows.length === 0) return [];
     const now = new Date().toISOString();
     this.db.sqlite
@@ -158,6 +204,16 @@ export class SessionStore {
          WHERE provider_session_id IS NOT NULL AND persona_revision != ?`,
       )
       .run(currentRevision, now, currentRevision);
+    for (const r of rows) {
+      if (r.provider_session_id) {
+        this.notifyRetired({
+          scopeKey: String(r.scope_key),
+          provider: String(r.active_provider) as ProviderId,
+          providerSessionId: String(r.provider_session_id),
+          reason: 'persona_changed',
+        });
+      }
+    }
     return rows.map((r) => String(r.scope_key));
   }
 
@@ -188,6 +244,12 @@ export class SessionStore {
            WHERE scope_key = ?`,
         )
         .run(currentRevision, now, scopeKey);
+      this.notifyRetired({
+        scopeKey,
+        provider: existing.activeProvider,
+        providerSessionId: existing.providerSessionId,
+        reason: 'persona_changed',
+      });
       return { session: this.get(scopeKey), invalidated: true };
     }
     this.db.sqlite
@@ -201,6 +263,7 @@ export class SessionStore {
    * Used after `/memory forget` or `/memory disable` so stale provider-side context is not resumed.
    */
   public invalidateScope(scopeKey: string): boolean {
+    const existing = this.get(scopeKey);
     const now = new Date().toISOString();
     const info = this.db.sqlite
       .prepare(
@@ -213,7 +276,16 @@ export class SessionStore {
          WHERE scope_key = ?`,
       )
       .run(now, scopeKey);
-    return Number(info.changes ?? 0) > 0;
+    const changed = Number(info.changes ?? 0) > 0;
+    if (changed && existing?.providerSessionId) {
+      this.notifyRetired({
+        scopeKey,
+        provider: existing.activeProvider,
+        providerSessionId: existing.providerSessionId,
+        reason: 'invalidated',
+      });
+    }
+    return changed;
   }
 
   /**
@@ -222,8 +294,12 @@ export class SessionStore {
    */
   public invalidateGuild(guildId: string): string[] {
     const rows = this.db.sqlite
-      .prepare('SELECT scope_key FROM sessions WHERE guild_id = ?')
-      .all(guildId) as Array<{ scope_key: string }>;
+      .prepare('SELECT scope_key, active_provider, provider_session_id FROM sessions WHERE guild_id = ?')
+      .all(guildId) as Array<{
+      scope_key: string;
+      active_provider: string;
+      provider_session_id: string | null;
+    }>;
     if (rows.length === 0) return [];
     const now = new Date().toISOString();
     this.db.sqlite
@@ -237,6 +313,16 @@ export class SessionStore {
          WHERE guild_id = ?`,
       )
       .run(now, guildId);
+    for (const r of rows) {
+      if (r.provider_session_id) {
+        this.notifyRetired({
+          scopeKey: String(r.scope_key),
+          provider: String(r.active_provider) as ProviderId,
+          providerSessionId: String(r.provider_session_id),
+          reason: 'guild_invalidated',
+        });
+      }
+    }
     return rows.map((r) => String(r.scope_key));
   }
 
@@ -264,6 +350,14 @@ export class SessionStore {
         now,
         scope.scopeKey,
       );
+    if (current.providerSessionId) {
+      this.notifyRetired({
+        scopeKey: scope.scopeKey,
+        provider: current.activeProvider,
+        providerSessionId: current.providerSessionId,
+        reason: 'reset',
+      });
+    }
     return this.get(scope.scopeKey)!;
   }
 
@@ -303,6 +397,14 @@ export class SessionStore {
         now,
         scope.scopeKey,
       );
+    if (providerChanged && current.providerSessionId) {
+      this.notifyRetired({
+        scopeKey: scope.scopeKey,
+        provider: current.activeProvider,
+        providerSessionId: current.providerSessionId,
+        reason: 'provider_switch',
+      });
+    }
     return this.get(scope.scopeKey)!;
   }
 

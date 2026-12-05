@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { AppConfig } from '../../shared/config/schema.js';
 import type { AppLogger as Logger } from '../../shared/logging/index.js';
@@ -6,6 +7,7 @@ import { buildSanitizedAgentEnv, ensureIsolatedSandboxCwd } from '../../shared/s
 import { probeBinaryVersion, runStreamingProcess } from './processRunner.js';
 import {
   classifyProviderError,
+  isEphemeralPurpose,
   type AgentProvider,
   type CreateSessionInput,
   type ModelInfo,
@@ -24,6 +26,57 @@ const CLAUDE_DISALLOWED_TOOLS_ALL =
   'Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Task,Agent,TodoWrite';
 const CLAUDE_DISALLOWED_TOOLS_EXCEPT_SEARCH =
   'Bash,Edit,Write,Read,Glob,Grep,WebFetch,NotebookEdit,Task,Agent,TodoWrite';
+const CLAUDE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Encodes a working directory path into Claude Code's `~/.claude/projects/<encoded>` folder name.
+ */
+export function encodeClaudeProjectDirName(cwd: string): string {
+  return path.resolve(cwd).replace(/[^a-zA-Z0-9-]/g, '-');
+}
+
+/**
+ * Resolves the exact on-disk transcript file and optional subdirectory for a single
+ * Claude Code session strictly scoped to the bot's isolated `sandboxCwd`.
+ * Rejects any non-UUID session ID to guarantee zero path traversal or cross-project deletion.
+ */
+export function resolveClaudeSessionPaths(
+  sandboxCwd: string,
+  sessionId: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): { projectDir: string; transcriptFile: string; sessionDir: string } | null {
+  const trimmed = sessionId.trim();
+  if (!CLAUDE_UUID_RE.test(trimmed)) return null;
+  const claudeConfigDir =
+    (baseEnv.CLAUDE_CONFIG_DIR ?? '').trim() || path.join(os.homedir(), '.claude');
+  const projectDir = path.join(
+    claudeConfigDir,
+    'projects',
+    encodeClaudeProjectDirName(sandboxCwd),
+  );
+  const transcriptFile = path.join(projectDir, `${trimmed}.jsonl`);
+  const sessionDir = path.join(projectDir, trimmed);
+  if (path.dirname(transcriptFile) !== projectDir || path.dirname(sessionDir) !== projectDir) {
+    return null;
+  }
+  return { projectDir, transcriptFile, sessionDir };
+}
+
+/**
+ * Builds Claude Code session persistence flags: disables disk persistence for one-shot tasks.
+ */
+export function buildClaudeSessionArgs(options: {
+  providerSessionId?: string;
+  purpose?: SendMessageRequest['purpose'];
+}): string[] {
+  if (options.providerSessionId) {
+    return ['--resume', options.providerSessionId];
+  }
+  if (isEphemeralPurpose(options.purpose)) {
+    return ['--no-session-persistence'];
+  }
+  return [];
+}
 
 /**
  * Builds strict Claude Code CLI tool-restriction arguments.
@@ -145,8 +198,34 @@ export class ClaudeCodeProvider implements AgentProvider {
     };
   }
 
-  public async terminateSession(_providerSessionId: string): Promise<void> {
-    // Per-turn headless invocation
+  public async terminateSession(providerSessionId: string): Promise<void> {
+    const targets = resolveClaudeSessionPaths(this.sandboxCwd, providerSessionId);
+    if (!targets) return;
+    try {
+      fs.rmSync(targets.transcriptFile, { force: true });
+      fs.rmSync(targets.sessionDir, { recursive: true, force: true });
+      const indexPath = path.join(targets.projectDir, 'sessions-index.json');
+      if (fs.existsSync(indexPath)) {
+        const parsed = JSON.parse(fs.readFileSync(indexPath, 'utf8')) as {
+          entries?: Array<{ sessionId?: string }>;
+          [key: string]: unknown;
+        };
+        if (Array.isArray(parsed.entries)) {
+          const filtered = parsed.entries.filter((e) => e?.sessionId !== providerSessionId.trim());
+          if (filtered.length !== parsed.entries.length) {
+            fs.writeFileSync(indexPath, JSON.stringify({ ...parsed, entries: filtered }, null, 2), {
+              encoding: 'utf8',
+              mode: 0o600,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      this.logger.debug('Claude Code session cleanup failed (non-fatal)', {
+        sessionId: providerSessionId.slice(0, 12),
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   public async sendMessage(
@@ -189,13 +268,17 @@ export class ClaudeCodeProvider implements AgentProvider {
       model,
     );
 
+    const isEphemeral = isEphemeralPurpose(request.purpose) && !request.providerSessionId;
     if (claudeEffort) {
       args.push('--effort', claudeEffort);
     }
 
-    if (request.providerSessionId) {
-      args.push('--resume', request.providerSessionId);
-    }
+    args.push(
+      ...buildClaudeSessionArgs({
+        providerSessionId: request.providerSessionId,
+        purpose: request.purpose,
+      }),
+    );
 
     const env = buildSanitizedAgentEnv({ provider: 'claude' });
     let sessionId = request.providerSessionId ?? '';
@@ -264,7 +347,7 @@ export class ClaudeCodeProvider implements AgentProvider {
 
     return {
       provider: this.id,
-      providerSessionId: sessionId,
+      providerSessionId: isEphemeral ? '' : sessionId,
       model,
       text: (finalText || streamedText).trim(),
       usage,

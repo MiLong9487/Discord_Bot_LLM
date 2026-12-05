@@ -37,6 +37,7 @@ export class ProviderManager {
   private readonly providers = new Map<ProviderId, AgentProvider>();
   private readonly cooldowns = new Map<ProviderId, { untilMs: number; reason: string; consecutiveErrors: number }>();
   private readonly availabilityCache = new Map<ProviderId, ProviderAvailability>();
+  private readonly pendingRetirements = new Set<Promise<void>>();
   private primaryProvider: ProviderId;
   private fallbackOrder: ProviderId[];
   private readonly now: () => number;
@@ -310,7 +311,35 @@ export class ProviderManager {
     return providerSpecific ?? this.config.dreaming.effort ?? 'low';
   }
 
+  public retireSession(id: ProviderId, providerSessionId: string): Promise<void> {
+    const trimmed = providerSessionId.trim();
+    if (!trimmed) return Promise.resolve();
+    const provider = this.providers.get(id);
+    if (!provider) return Promise.resolve();
+
+    const task = provider
+      .terminateSession(trimmed)
+      .catch((err) => {
+        this.logger.debug('Provider session retirement failed (non-fatal)', {
+          provider: id,
+          sessionId: trimmed.slice(0, 12),
+          err: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        this.pendingRetirements.delete(task);
+      });
+    this.pendingRetirements.add(task);
+    return task;
+  }
+
+  public async flushPendingRetirements(): Promise<void> {
+    if (this.pendingRetirements.size === 0) return;
+    await Promise.allSettled([...this.pendingRetirements]);
+  }
+
   public async disposeAll(): Promise<void> {
+    await this.flushPendingRetirements();
     for (const p of this.providers.values()) {
       await p.dispose();
     }

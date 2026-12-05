@@ -72,7 +72,9 @@ export function createAppRuntime(options: CreateAppRuntimeOptions): AppRuntime {
         }
 
         const archive = new ConversationArchive(db, config.memory.archiveRetentionDays);
-        const sessions = new SessionStore(db);
+        const sessions = new SessionStore(db, retired => {
+            void providerManager.retireSession(retired.provider, retired.providerSessionId);
+        });
         const coordinator = new SessionCoordinator(config.security.maxConcurrentTurns);
         const profiles = new UserProfileStore(db);
         const memoryStore = new MemoryStore(db, profiles, archive, logger.child({ mod: 'memory' }));

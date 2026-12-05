@@ -9,6 +9,7 @@ import { StdioJsonRpcClient } from './jsonrpcStdio.js';
 import { probeBinaryVersion, runStreamingProcess } from './processRunner.js';
 import {
   classifyProviderError,
+  isEphemeralPurpose,
   ProviderError,
   type AgentProvider,
   type CreateSessionInput,
@@ -58,6 +59,18 @@ function materializeTempImages(images?: readonly ProviderImageInput[]): {
       }
     },
   };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Builds safe `codex delete --force <uuid>` arguments for permanently deleting a retired Codex session.
+ * Rejects non-UUID values so flag injection or ambiguous name matching cannot occur.
+ */
+export function buildCodexDeleteArgs(sessionId: string): string[] | null {
+  const trimmed = sessionId.trim();
+  if (!UUID_RE.test(trimmed)) return null;
+  return ['delete', '--force', trimmed];
 }
 
 /**
@@ -134,8 +147,31 @@ export class CodexProvider implements AgentProvider {
     };
   }
 
-  public async terminateSession(_providerSessionId: string): Promise<void> {
-    // Per-turn app-server or exec invocation cleans up on close.
+  public async terminateSession(providerSessionId: string): Promise<void> {
+    const args = buildCodexDeleteArgs(providerSessionId);
+    if (!args) return;
+    try {
+      const env = buildSanitizedAgentEnv({ provider: 'codex' });
+      const res = await runStreamingProcess({
+        provider: this.id,
+        binary: this.config.providers.codex.binary,
+        args,
+        cwd: this.sandboxCwd,
+        env,
+        timeoutMs: 15_000,
+      });
+      if (res.exitCode !== 0) {
+        this.logger.debug('Codex session deletion returned non-zero exit', {
+          exitCode: res.exitCode,
+          sessionId: providerSessionId.slice(0, 12),
+        });
+      }
+    } catch (err) {
+      this.logger.debug('Codex session deletion failed (non-fatal)', {
+        sessionId: providerSessionId.slice(0, 12),
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   public async sendMessage(
@@ -192,6 +228,7 @@ export class CodexProvider implements AgentProvider {
       rejectTurn = rej;
     });
 
+    const isEphemeral = isEphemeralPurpose(request.purpose) && !request.providerSessionId;
     const allowWebSearch = request.allowWebSearch === true && request.purpose === 'chat';
 
     const client = new StdioJsonRpcClient(
@@ -304,7 +341,7 @@ export class CodexProvider implements AgentProvider {
             cwd: this.sandboxCwd,
             approvalPolicy: 'never',
             sandbox: 'read-only',
-            ephemeral: false,
+            ephemeral: isEphemeral,
             ...(model ? { model } : {}),
             ...(request.systemPrompt ? { developerInstructions: request.systemPrompt } : {}),
           },
@@ -339,7 +376,7 @@ export class CodexProvider implements AgentProvider {
 
       return {
         provider: this.id,
-        providerSessionId: threadId,
+        providerSessionId: isEphemeral ? '' : threadId,
         model,
         text: streamedText.trim(),
         usage,
@@ -372,6 +409,7 @@ export class CodexProvider implements AgentProvider {
       request.resumeSystemPrompt,
     );
 
+    const isEphemeral = isEphemeralPurpose(request.purpose) && !request.providerSessionId;
     const args: string[] = request.providerSessionId
       ? ['exec', 'resume', request.providerSessionId]
       : ['exec'];
@@ -390,6 +428,9 @@ export class CodexProvider implements AgentProvider {
       'features.hooks=false',
       ...buildCodexWebSearchArgs(allowWebSearch),
     );
+    if (isEphemeral) {
+      args.push('--ephemeral');
+    }
     for (const imgPath of tempImages.paths) {
       args.push('--image', imgPath);
     }
@@ -449,7 +490,7 @@ export class CodexProvider implements AgentProvider {
 
     return {
       provider: this.id,
-      providerSessionId: threadId,
+      providerSessionId: isEphemeral ? '' : threadId,
       model,
       text: text.trim(),
       usage,

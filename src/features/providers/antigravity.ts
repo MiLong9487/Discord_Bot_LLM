@@ -8,6 +8,7 @@ import { StdioJsonRpcClient } from './jsonrpcStdio.js';
 import { probeBinaryVersion, runStreamingProcess } from './processRunner.js';
 import {
   classifyProviderError,
+  isEphemeralPurpose,
   ProviderError,
   type AgentProvider,
   type CreateSessionInput,
@@ -130,6 +131,17 @@ const AGY_CHAT_DENY_SETTINGS = buildAgySettingsForTurn(false);
 
 const EXECUTOR_ERROR_BANNER_RE = /^⚠\s*agent executor error:\s*(.+)$/i;
 const MODELS_CACHE_TTL_MS = 10 * 60_000;
+const SAFE_AGY_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
+
+/**
+ * Builds safe `agy conversations clean --yes <id>` arguments for deleting a single
+ * retired or ephemeral Antigravity conversation. Rejects flag-like or malformed IDs.
+ */
+export function buildAgyCleanArgs(conversationId: string): string[] | null {
+  const trimmed = conversationId.trim();
+  if (!SAFE_AGY_CONVERSATION_ID_RE.test(trimmed)) return null;
+  return ['conversations', 'clean', '--yes', trimmed];
+}
 
 export class AntigravityProvider implements AgentProvider {
   public readonly id = 'antigravity' as const;
@@ -250,8 +262,34 @@ export class AntigravityProvider implements AgentProvider {
     };
   }
 
-  public async terminateSession(_providerSessionId: string): Promise<void> {
-    // Headless turns are per-invocation; no persistent daemon per session to tear down.
+  public async terminateSession(providerSessionId: string): Promise<void> {
+    const args = buildAgyCleanArgs(providerSessionId);
+    if (!args) return;
+    try {
+      const env = buildSanitizedAgentEnv({
+        provider: 'antigravity',
+        stripGoogleApiKeys: this.config.providers.antigravity.stripApiKeys,
+      });
+      const res = await runStreamingProcess({
+        provider: this.id,
+        binary: this.config.providers.antigravity.binary,
+        args,
+        cwd: this.sandboxCwd,
+        env,
+        timeoutMs: 15_000,
+      });
+      if (res.exitCode !== 0) {
+        this.logger.debug('Antigravity session cleanup returned non-zero exit', {
+          exitCode: res.exitCode,
+          sessionId: providerSessionId.slice(0, 12),
+        });
+      }
+    } catch (err) {
+      this.logger.debug('Antigravity session cleanup failed (non-fatal)', {
+        sessionId: providerSessionId.slice(0, 12),
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   public async sendMessage(
@@ -313,6 +351,7 @@ export class AntigravityProvider implements AgentProvider {
       provider: 'antigravity',
       stripGoogleApiKeys: this.config.providers.antigravity.stripApiKeys,
     });
+    const isEphemeral = isEphemeralPurpose(request.purpose) && !request.providerSessionId;
 
     let conversationId = request.providerSessionId ?? '';
     let streamedText = '';
@@ -321,92 +360,98 @@ export class AntigravityProvider implements AgentProvider {
     let finalError = '';
     let usage: UsageStats | undefined;
 
-    const result = await runStreamingProcess({
-      provider: this.id,
-      binary: this.config.providers.antigravity.binary,
-      args,
-      cwd: this.sandboxCwd,
-      env,
-      timeoutMs: timeoutMs + 5000,
-      signal,
-      onStdoutLine: (line) => {
-        let ev: Record<string, unknown>;
-        try {
-          ev = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          return;
-        }
+    try {
+      const result = await runStreamingProcess({
+        provider: this.id,
+        binary: this.config.providers.antigravity.binary,
+        args,
+        cwd: this.sandboxCwd,
+        env,
+        timeoutMs: timeoutMs + 5000,
+        signal,
+        onStdoutLine: (line) => {
+          let ev: Record<string, unknown>;
+          try {
+            ev = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return;
+          }
 
-        if (typeof ev.conversation_id === 'string' && ev.conversation_id.length > 0) {
-          conversationId = ev.conversation_id;
-        }
+          if (typeof ev.conversation_id === 'string' && ev.conversation_id.length > 0) {
+            conversationId = ev.conversation_id;
+          }
 
-        if (ev.event === 'step_update' && ev.step_update && typeof ev.step_update === 'object') {
-          const step = ev.step_update as Record<string, unknown>;
-          if (typeof step.conversation_id === 'string' && step.conversation_id.length > 0) {
-            conversationId = step.conversation_id;
+          if (ev.event === 'step_update' && ev.step_update && typeof ev.step_update === 'object') {
+            const step = ev.step_update as Record<string, unknown>;
+            if (typeof step.conversation_id === 'string' && step.conversation_id.length > 0) {
+              conversationId = step.conversation_id;
+            }
+            if (step.step_type === 'tool' && step.tool_name === 'search_web' && step.state === 'DONE') {
+              this.logger.debug('Antigravity search_web tool completed', {
+                durationSeconds: step.duration_seconds,
+              });
+            }
+            if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
+              streamedText += step.text_delta;
+              callbacks?.onTextDelta?.(step.text_delta);
+            }
+          } else if (ev.event === 'result' && ev.result && typeof ev.result === 'object') {
+            const resObj = ev.result as Record<string, unknown>;
+            if (typeof resObj.conversation_id === 'string' && resObj.conversation_id.length > 0) {
+              conversationId = resObj.conversation_id;
+            }
+            if (typeof resObj.status === 'string') {
+              finalStatus = resObj.status;
+            }
+            if (typeof resObj.response === 'string') {
+              finalResponse = resObj.response;
+            }
+            if (typeof resObj.error === 'string') {
+              finalError = resObj.error;
+            }
+            if (resObj.usage && typeof resObj.usage === 'object') {
+              const u = resObj.usage as Record<string, unknown>;
+              usage = {
+                inputTokens: Number(u.input_tokens ?? 0),
+                outputTokens: Number(u.output_tokens ?? 0),
+                cachedTokens: Number(u.cache_read_tokens ?? 0),
+                thinkingTokens: Number(u.thinking_tokens ?? 0),
+                totalTokens: Number(u.total_tokens ?? 0),
+              };
+            }
           }
-          if (step.step_type === 'tool' && step.tool_name === 'search_web' && step.state === 'DONE') {
-            this.logger.debug('Antigravity search_web tool completed', {
-              durationSeconds: step.duration_seconds,
-            });
-          }
-          if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
-            streamedText += step.text_delta;
-            callbacks?.onTextDelta?.(step.text_delta);
-          }
-        } else if (ev.event === 'result' && ev.result && typeof ev.result === 'object') {
-          const resObj = ev.result as Record<string, unknown>;
-          if (typeof resObj.conversation_id === 'string' && resObj.conversation_id.length > 0) {
-            conversationId = resObj.conversation_id;
-          }
-          if (typeof resObj.status === 'string') {
-            finalStatus = resObj.status;
-          }
-          if (typeof resObj.response === 'string') {
-            finalResponse = resObj.response;
-          }
-          if (typeof resObj.error === 'string') {
-            finalError = resObj.error;
-          }
-          if (resObj.usage && typeof resObj.usage === 'object') {
-            const u = resObj.usage as Record<string, unknown>;
-            usage = {
-              inputTokens: Number(u.input_tokens ?? 0),
-              outputTokens: Number(u.output_tokens ?? 0),
-              cachedTokens: Number(u.cache_read_tokens ?? 0),
-              thinkingTokens: Number(u.thinking_tokens ?? 0),
-              totalTokens: Number(u.total_tokens ?? 0),
-            };
-          }
-        }
-      },
-    });
+        },
+      });
 
-    const text = (finalResponse || streamedText).trim();
-    const bannerMatch = EXECUTOR_ERROR_BANNER_RE.exec(text);
-    if (bannerMatch) {
-      throw classifyProviderError(this.id, bannerMatch[1] ?? text, result.exitCode);
-    }
-
-    if (result.exitCode !== 0 || (finalStatus && finalStatus !== 'SUCCESS') || finalError) {
-      const diagnostic = [finalError, result.stderr, text].filter(Boolean).join('\n').trim();
-      const classified = classifyProviderError(this.id, diagnostic, result.exitCode);
-      if (classified.code === 'INVALID_MODEL') {
-        this.cachedModels = [];
-        this.cachedModelsAtMs = 0;
+      const text = (finalResponse || streamedText).trim();
+      const bannerMatch = EXECUTOR_ERROR_BANNER_RE.exec(text);
+      if (bannerMatch) {
+        throw classifyProviderError(this.id, bannerMatch[1] ?? text, result.exitCode);
       }
-      throw classified;
-    }
 
-    return {
-      provider: this.id,
-      providerSessionId: conversationId,
-      model,
-      text,
-      usage,
-      latencyMs: Date.now() - startMs,
-    };
+      if (result.exitCode !== 0 || (finalStatus && finalStatus !== 'SUCCESS') || finalError) {
+        const diagnostic = [finalError, result.stderr, text].filter(Boolean).join('\n').trim();
+        const classified = classifyProviderError(this.id, diagnostic, result.exitCode);
+        if (classified.code === 'INVALID_MODEL') {
+          this.cachedModels = [];
+          this.cachedModelsAtMs = 0;
+        }
+        throw classified;
+      }
+
+      return {
+        provider: this.id,
+        providerSessionId: isEphemeral ? '' : conversationId,
+        model,
+        text,
+        usage,
+        latencyMs: Date.now() - startMs,
+      };
+    } finally {
+      if (isEphemeral && conversationId) {
+        await this.terminateSession(conversationId);
+      }
+    }
   }
 
   /**
@@ -431,6 +476,7 @@ export class AntigravityProvider implements AgentProvider {
       provider: 'antigravity',
       stripGoogleApiKeys: this.config.providers.antigravity.stripApiKeys,
     });
+    const isEphemeral = isEphemeralPurpose(request.purpose) && !request.providerSessionId;
 
     let streamedText = '';
     let activeSessionId = request.providerSessionId ?? '';
@@ -573,7 +619,7 @@ export class AntigravityProvider implements AgentProvider {
 
       return {
         provider: this.id,
-        providerSessionId: activeSessionId,
+        providerSessionId: isEphemeral ? '' : activeSessionId,
         model,
         text,
         usage,
@@ -594,6 +640,9 @@ export class AntigravityProvider implements AgentProvider {
       signal?.removeEventListener('abort', onAbort);
       await client.close();
       isolatedMedia.cleanup();
+      if (isEphemeral && activeSessionId) {
+        await this.terminateSession(activeSessionId);
+      }
     }
   }
 

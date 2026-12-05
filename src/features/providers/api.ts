@@ -9,16 +9,25 @@ import type { AgentProvider } from './types.js';
 export {
     AntigravityProvider,
     buildAcpPromptBlocks,
+    buildAgyCleanArgs,
     buildAgySettingsForTurn,
     buildCombinedPrompt,
     type AcpPromptBlock,
 } from './antigravity.js';
-export { buildClaudeStreamJsonUserMessage, buildClaudeToolArgs, ClaudeCodeProvider } from './claude.js';
-export { buildCodexWebSearchArgs, CodexProvider } from './codex.js';
+export {
+    buildClaudeSessionArgs,
+    buildClaudeStreamJsonUserMessage,
+    buildClaudeToolArgs,
+    ClaudeCodeProvider,
+    encodeClaudeProjectDirName,
+    resolveClaudeSessionPaths,
+} from './claude.js';
+export { buildCodexDeleteArgs, buildCodexWebSearchArgs, CodexProvider } from './codex.js';
 export { MockProvider, type MockProviderOptions, type MockResponder, type RecordedProviderCall } from './mock.js';
 export { ProviderManager, type ProviderHealthState, type SendWithFallbackOptions } from './manager.js';
 export {
     classifyProviderError,
+    isEphemeralPurpose,
     ProviderError,
     type AgentProvider,
     type CreateSessionInput,
@@ -31,6 +40,7 @@ export {
     type ProviderMediaInput,
     type ProviderSessionHandle,
     type ReasoningEffort,
+    type RequestPurpose,
     type ResumeSessionInput,
     type SendMessageRequest,
     type SendMessageResult,

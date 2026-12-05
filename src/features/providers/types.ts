@@ -150,6 +150,16 @@ export interface AgentProvider {
   dispose(): Promise<void>;
 }
 
+export type RequestPurpose = NonNullable<SendMessageRequest['purpose']>;
+
+/**
+ * Returns true for one-shot background/diagnostic turns whose CLI sessions
+ * will never be resumed and should not clutter the user's local resume picker.
+ */
+export function isEphemeralPurpose(purpose?: SendMessageRequest['purpose']): boolean {
+  return purpose === 'dreaming' || purpose === 'decision_gate' || purpose === 'probe';
+}
+
 export function classifyProviderError(
   provider: ProviderId,
   rawText: string,

@@ -45,6 +45,7 @@ export class MockProvider implements AgentProvider {
   public responder: MockResponder;
   public failWith?: () => ProviderError | null;
   public readonly calls: RecordedProviderCall[] = [];
+  public readonly terminatedSessions: string[] = [];
   private readonly activeSessions = new Set<string>();
 
   constructor(options: MockProviderOptions = {}) {
@@ -113,6 +114,9 @@ export class MockProvider implements AgentProvider {
   }
 
   public async terminateSession(providerSessionId: string): Promise<void> {
+    if (providerSessionId) {
+      this.terminatedSessions.push(providerSessionId);
+    }
     this.activeSessions.delete(providerSessionId);
   }
 
