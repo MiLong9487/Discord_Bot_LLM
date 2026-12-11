@@ -608,6 +608,9 @@ rl.on('line', (line) => {
                 .map(l => JSON.parse(l) as string[]);
             expect(claudeArgsLog[0]).toContain('--no-session-persistence');
             expect(claudeArgsLog[1]).not.toContain('--no-session-persistence');
+            const snapIdx = claudeArgsLog[1]!.indexOf('--system-prompt-snapshot');
+            expect(snapIdx).toBeGreaterThan(-1);
+            expect(claudeArgsLog[1]![snapIdx + 1]).toBe('off');
 
             // Seed two Claude session files + sessions-index.json in the isolated sandbox project folder
             const targetPaths = resolveClaudeSessionPaths(h.config.paths.sandboxCwd, claudeUuid, process.env)!;

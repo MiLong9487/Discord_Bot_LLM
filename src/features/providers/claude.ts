@@ -264,6 +264,8 @@ export class ClaudeCodeProvider implements AgentProvider {
       this.emptyMcpConfigPath,
       '--system-prompt',
       request.systemPrompt,
+      '--system-prompt-snapshot',
+      'off',
       '--model',
       model,
     );

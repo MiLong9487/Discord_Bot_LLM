@@ -6,7 +6,7 @@ import {
     formatDiscordReply,
     partitionBacklog,
 } from '../src/features/chat/api.js';
-import { MockProvider } from '../src/features/providers/api.js';
+import { MockProvider, ProviderError } from '../src/features/providers/api.js';
 import { makeChannelScope } from '../src/shared/security/scope.js';
 import { createMemoryAdapter, createTestHarness } from './helpers.js';
 
@@ -840,6 +840,64 @@ describe('Group Chat Behavior, Response Decision Engine & Proactive Controls', (
         });
         expect(rNo.action).toBe('silent');
         expect(out.sent.length).toBe(sentBefore);
+
+        await h.cleanup();
+    });
+
+    it('executeProactiveTurn preserves webSearch in systemPrompt and never hijacks activeProvider on [SILENT] fallback', async () => {
+        let agyFail = false;
+        const agy = new MockProvider({
+            id: 'antigravity',
+            failWith: () => (agyFail ? new ProviderError('antigravity', 'INTERNAL_ERROR', 'transient error') : null),
+            responder: () => '安安，我在喔！',
+        });
+        const claude = new MockProvider({
+            id: 'claude',
+            responder: () => '[SILENT]',
+        });
+        const h = createTestHarness({
+            providers: [agy, claude],
+            primaryProvider: 'antigravity',
+            fallbackOrder: ['antigravity', 'claude'],
+            toolsOverrides: { webSearch: true },
+        });
+        const scope = makeChannelScope('600000000000000014', '610000000000000014');
+        const out = createMemoryAdapter('pro-reg');
+
+        // Turn 1 establishes active antigravity session
+        await h.runtime.conversation.handleIncomingMessage({
+            messageId: 'preg-1',
+            scope,
+            authorId: 'user-A',
+            authorName: '阿明',
+            authorIsBot: false,
+            content: '@小光 你好呀',
+            mentionsBot: true,
+            mentionsOtherHumans: false,
+            repliesToBot: false,
+            mentionedUserIds: ['bot'],
+            nowMs: Date.now(),
+            adapter: out.adapter,
+        });
+        const beforeSession = h.runtime.sessions.get(scope.scopeKey)!;
+        expect(beforeSession.activeProvider).toBe('antigravity');
+        expect(beforeSession.providerSessionId).toBeTruthy();
+
+        // Proactive turn hits transient antigravity failure -> falls back to claude -> returns [SILENT]
+        agyFail = true;
+        const sent = await h.runtime.conversation.executeProactiveTurn(scope, out.adapter);
+        expect(sent).toBe(false);
+        expect(claude.calls).toHaveLength(1);
+        expect(claude.calls[0]!.request.allowWebSearch).toBe(false);
+        expect(claude.calls[0]!.request.systemPrompt).toContain('即時上網搜尋（已開啟）');
+        expect(claude.calls[0]!.request.systemPrompt).not.toContain('即時上網搜尋（已關閉）');
+
+        await h.runtime.providerManager.flushPendingRetirements();
+        // Original antigravity session MUST remain active; temporary [SILENT] claude session MUST be retired!
+        const afterSession = h.runtime.sessions.get(scope.scopeKey)!;
+        expect(afterSession.activeProvider).toBe('antigravity');
+        expect(afterSession.providerSessionId).toBe(beforeSession.providerSessionId);
+        expect(claude.terminatedSessions).toContain(claude.calls[0]!.sessionId);
 
         await h.cleanup();
     });

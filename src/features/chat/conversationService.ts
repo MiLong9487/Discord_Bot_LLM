@@ -821,13 +821,16 @@ export class ConversationService {
                         messageId: 'proactive',
                         authorName: '系統提示',
                         authorId: 'system',
-                        content: '頻道安靜了一段時間，若適合延續先前脈絡或開啟話題請依既有人格回應，否則回覆 [SILENT]。',
+                        content:
+                            '頻道安靜了一段時間，若適合延續先前脈絡或開啟話題請依既有人格回應（本回合主動開口不需上網搜尋），否則回覆 [SILENT]。',
                     },
                 ],
             });
 
+            // Keep session-level systemPrompt consistent with normal turns (KV-cache & snapshot safe);
+            // restrict web search for this proactive turn only via `allowWebSearch: false` and turn hint.
             const proactivePromptOpts = {
-                webSearch: false,
+                webSearch: this.deps.config.tools.webSearch,
                 readLinks: this.deps.config.tools.readLinks,
                 readImages: this.deps.config.tools.readImages,
                 readAudio: this.deps.config.tools.readAudio,
@@ -847,6 +850,11 @@ export class ConversationService {
                     allowWebSearch: false,
                 },
                 signal,
+                onFallbackSwitch: nextProvider => ({
+                    providerSessionId: undefined,
+                    model: this.deps.providerManager.getDefaultModelFor(nextProvider),
+                    effort: this.deps.providerManager.getDefaultEffortFor(nextProvider),
+                }),
             });
 
             if (signal.aborted || this.stopped) {
@@ -855,6 +863,20 @@ export class ConversationService {
                 }
                 return false;
             }
+
+            const formatted = formatDiscordReply(res.text, { maxBubbles: 2 });
+            if (formatted.silent || formatted.bubbles.length === 0) {
+                // Never overwrite the channel's active provider/session because of a [SILENT] proactive turn
+                if (
+                    res.providerSessionId &&
+                    (res.provider !== session.activeProvider ||
+                        res.providerSessionId !== session.providerSessionId)
+                ) {
+                    void this.deps.providerManager.retireSession(res.provider, res.providerSessionId);
+                }
+                return false;
+            }
+
             const sessionUpdate = this.deps.sessions.updateAfterTurn({
                 scopeKey: scope.scopeKey,
                 activeProvider: res.provider,
@@ -870,9 +892,6 @@ export class ConversationService {
                 return false;
             }
             this.deps.memoryStore.markRecalled(recalled.map(r => r.memory.id));
-
-            const formatted = formatDiscordReply(res.text, { maxBubbles: 2 });
-            if (formatted.silent || formatted.bubbles.length === 0) return false;
 
             for (let i = 0; i < formatted.bubbles.length; i++) {
                 const bubble = formatted.bubbles[i]!;
